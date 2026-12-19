@@ -2662,6 +2662,7 @@
 "With Picture in Picture on, a video carries on in a small window when you leave the app." = "ピクチャ・イン・ピクチャがオンの場合、Appを離れても動画は小さなウインドウで再生を続けます。";
 "Video Tags are the short labels above the progress bar in full screen, such as 4K and H265." = "ビデオタグは、フルスクリーン時にシークバーの上に表示される4KやH265などの短いラベルです。";
 "Show Video Tags" = "ビデオタグを表示";
+"Always Show Video Tags" = "ビデオタグを常に表示";
 "Battery Percentage" = "バッテリー残量（%）";
 "Always Show" = "常に表示";
 "Transparent Background" = "背景を透明にする";
@@ -3674,6 +3675,8 @@
 
 /* Music: player styles (App/MusicPlayerSkins.swift) */
 "Player Style" = "プレーヤーのスタイル";
+"Left and Right Change Songs" = "左右で曲を切り替え";
+"Clicking left or right on the remote in Now Playing goes to the previous or next song, as in Apple Music, instead of back or ahead 10 seconds." = "再生中画面でリモコンの左右をクリックすると、10秒戻る／進む代わりに、Apple Musicと同じように前の曲／次の曲に移動します。";
 "Glass" = "ガラス";
 "Glass Tint in Light Mode" = "ライトモードのガラスの濃さ";
 "Glass Tint in Dark Mode" = "ダークモードのガラスの濃さ";
@@ -4017,6 +4020,7 @@
 "Variables" = "変数";
 "Popular on Yingxia" = "映匣で人気";
 "Most Commented on Yingxia" = "映匣で話題のひとこと";
+"Notes on Yingxia" = "映匣のひとこと";
 "This private script can't be opened by this version of Yingxia. Update the app and try again." = "このバージョンの影匣ではこの非公開スクリプトを開けません。アプリをアップデートしてもう一度お試しください。";
 "This private script is damaged, or was changed after it was encrypted." = "この非公開スクリプトは壊れているか、暗号化された後に変更されています。";
 /* Show Who Watched (#5976) */
@@ -4336,7 +4340,7 @@
 "Play a voice's sample to hear it before you choose it." = "声を選ぶ前に、サンプルを再生して聴いてみましょう。";
 "Play Sample" = "サンプルを再生";
 "Stop Sample" = "サンプルを停止";
-"Clears artwork, episode lists, danmaku, address mappings and the song cache. Playback history, subscriptions, pinned sources and skip settings are kept." = "画像・エピソード一覧・コメント・アドレス対応・曲のキャッシュを削除します。視聴履歴・購読・固定ソース・スキップ設定は保持します。";
+"Clears artwork, episode lists, danmaku, address mappings, the song cache, downloaded subtitles and read-aloud voices. Playback history, subscriptions, pinned sources, skip settings and generated subtitles are kept." = "画像・エピソード一覧・コメント・アドレス対応・曲のキャッシュ・ダウンロードした字幕・読み上げ音声を削除します。視聴履歴・購読・固定ソース・スキップ設定・生成した字幕は保持します。";
 "Song Cache" = "曲のキャッシュ";
 "Songs you play for a while are kept on this device, so they start at once next time and play without a connection. They are fetched over Wi-Fi only, and the songs played longest ago make room for new ones. Songs downloaded for offline aren't counted here." = "しばらく再生した曲はこのデバイスに保存され、次回はすぐに再生が始まり、オフラインでも再生できます。取得は Wi-Fi のみで、容量を超えると最も長く再生していない曲から削除されます。オフライン用にダウンロードした曲は含まれません。";
 "Song Cache Size" = "曲のキャッシュサイズ";
@@ -4406,3 +4410,13 @@
 "Update Yingxia on the other device to pick what to send and to send sign-ins." = "送信する内容を選んだりログイン情報を送ったりするには、もう一方のデバイスの映匣をアップデートしてください。";
 "Added %lld sign-ins." = "ログイン情報を %lld 件追加しました。";
 "The sign-ins sent with this setup couldn't be read. Sign in again on this device." = "この設定と一緒に送られたログイン情報を読み取れませんでした。このデバイスでもう一度ログインしてください。";
+
+/* Player: a picked engine can't take the playing video (#7689). */
+"This video stays with its current player engine. The choice applies to the next video it can play." = "この動画は現在の再生エンジンのまま再生します。選んだエンジンは、そのエンジンで再生できる次の動画から使われます。";
+
+/* Cloud Files: a saved file its folder no longer holds (#7767). */
+"%@ is no longer in its folder on the drive. It may have been moved, renamed or deleted." = "「%@」はドライブの元のフォルダにありません。移動、名前の変更、または削除された可能性があります。";
+"%@ is no longer in its folder on the drive. It may have been moved, renamed or deleted. You stopped at %@." = "「%@」はドライブの元のフォルダにありません。移動、名前の変更、または削除された可能性があります。前回は %@ まで見ていました。";
+
+/* Recommend: the heading over the picture a recommendation shares. */
+"Card Preview" = "画像のプレビュー";

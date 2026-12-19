@@ -2662,6 +2662,7 @@
 "With Picture in Picture on, a video carries on in a small window when you leave the app." = "PIP를 켜면 앱을 떠날 때 비디오가 작은 윈도우에서 계속 재생됩니다.";
 "Video Tags are the short labels above the progress bar in full screen, such as 4K and H265." = "비디오 태그는 전체 화면에서 진행 막대 위에 표시되는 4K, H265 같은 짧은 레이블입니다.";
 "Show Video Tags" = "비디오 태그 표시";
+"Always Show Video Tags" = "비디오 태그 항상 표시";
 "Battery Percentage" = "배터리 퍼센트";
 "Always Show" = "항상 표시";
 "Transparent Background" = "투명 배경";
@@ -3674,6 +3675,8 @@
 
 /* Music: player styles (App/MusicPlayerSkins.swift) */
 "Player Style" = "플레이어 스타일";
+"Left and Right Change Songs" = "좌우로 곡 전환";
+"Clicking left or right on the remote in Now Playing goes to the previous or next song, as in Apple Music, instead of back or ahead 10 seconds." = "지금 재생 중 화면에서 리모컨의 왼쪽이나 오른쪽을 클릭하면 10초 뒤로/앞으로 이동하는 대신 Apple Music처럼 이전 곡/다음 곡으로 이동합니다.";
 "Glass" = "글라스";
 "Glass Tint in Light Mode" = "라이트 모드의 유리 색조";
 "Glass Tint in Dark Mode" = "다크 모드의 유리 색조";
@@ -4017,6 +4020,7 @@
 "Variables" = "변수";
 "Popular on Yingxia" = "영샤에서 인기";
 "Most Commented on Yingxia" = "영샤 화제의 한마디";
+"Notes on Yingxia" = "영샤 추천글";
 "This private script can't be opened by this version of Yingxia. Update the app and try again." = "이 버전의 Yingxia에서는 이 비공개 스크립트를 열 수 없습니다. 앱을 업데이트한 후 다시 시도하세요.";
 "This private script is damaged, or was changed after it was encrypted." = "이 비공개 스크립트가 손상되었거나 암호화된 후 변경되었습니다.";
 /* Show Who Watched (#5976) */
@@ -4336,7 +4340,7 @@
 "Play a voice's sample to hear it before you choose it." = "목소리를 고르기 전에 샘플을 재생해 들어 보세요.";
 "Play Sample" = "샘플 재생";
 "Stop Sample" = "샘플 정지";
-"Clears artwork, episode lists, danmaku, address mappings and the song cache. Playback history, subscriptions, pinned sources and skip settings are kept." = "아트워크, 회차 목록, 탄막, 주소 매핑, 노래 캐시를 지웁니다. 재생 기록, 구독, 고정된 소스, 건너뛰기 설정은 유지됩니다.";
+"Clears artwork, episode lists, danmaku, address mappings, the song cache, downloaded subtitles and read-aloud voices. Playback history, subscriptions, pinned sources, skip settings and generated subtitles are kept." = "아트워크, 회차 목록, 탄막, 주소 매핑, 노래 캐시, 다운로드한 자막, 낭독 음성을 지웁니다. 재생 기록, 구독, 고정된 소스, 건너뛰기 설정, 생성한 자막은 유지됩니다.";
 "Song Cache" = "노래 캐시";
 "Songs you play for a while are kept on this device, so they start at once next time and play without a connection. They are fetched over Wi-Fi only, and the songs played longest ago make room for new ones. Songs downloaded for offline aren't counted here." = "잠시 이상 재생한 노래는 이 기기에 보관되어 다음에 바로 재생되고 연결 없이도 재생됩니다. Wi-Fi에서만 가져오며, 가장 오래전에 재생한 노래부터 지워 공간을 만듭니다. 오프라인용으로 다운로드한 노래는 포함되지 않습니다.";
 "Song Cache Size" = "노래 캐시 크기";
@@ -4406,3 +4410,13 @@
 "Update Yingxia on the other device to pick what to send and to send sign-ins." = "보낼 항목을 고르고 로그인 정보를 보내려면 다른 기기의 映匣를 업데이트하세요.";
 "Added %lld sign-ins." = "로그인 정보 %lld개를 추가했습니다.";
 "The sign-ins sent with this setup couldn't be read. Sign in again on this device." = "이 설정과 함께 보낸 로그인 정보를 읽을 수 없습니다. 이 기기에서 다시 로그인하세요.";
+
+/* Player: a picked engine can't take the playing video (#7689). */
+"This video stays with its current player engine. The choice applies to the next video it can play." = "이 동영상은 현재 재생 엔진으로 계속 재생됩니다. 선택한 엔진은 재생할 수 있는 다음 동영상부터 적용됩니다.";
+
+/* Cloud Files: a saved file its folder no longer holds (#7767). */
+"%@ is no longer in its folder on the drive. It may have been moved, renamed or deleted." = "'%@' 파일이 드라이브의 원래 폴더에 없습니다. 이동되었거나 이름이 바뀌었거나 삭제되었을 수 있습니다.";
+"%@ is no longer in its folder on the drive. It may have been moved, renamed or deleted. You stopped at %@." = "'%@' 파일이 드라이브의 원래 폴더에 없습니다. 이동되었거나 이름이 바뀌었거나 삭제되었을 수 있습니다. 마지막으로 %@까지 보았습니다.";
+
+/* Recommend: the heading over the picture a recommendation shares. */
+"Card Preview" = "이미지 미리보기";

@@ -49,8 +49,10 @@ import TVCore
     private var resumeTask: Task<Void, Never>?
     /// Every enabled subscription merged in list order, plus configured cloud drives.
     var subscription: Subscription? {
-        didSet { refreshMusicSpiders() }
+        didSet { subscriptionRevision &+= 1; refreshMusicSpiders() }
     }
+    /// Bumps whenever `subscription` changes, so lists worked out from its sources can be kept until then.
+    private(set) var subscriptionRevision = 0
     /// Bumps when a source is marked music or video (`SourceMediaKinds`), for menus and the Sources page.
     private(set) var sourceKindsRevision = 0
     /// The address being typed in to add a subscription.
@@ -283,8 +285,11 @@ import TVCore
         // Cloud Files is part of Sources now: a signed-in drive's tile there opens its files. The section stays so saved
         // tab orders and launch pages still read; it is never listed.
         var hidden: [AppSection] = extrasUnlocked || !lxSources.isEmpty ? [.files] : [.music, .files]
-        if MangaStore.shared.repositories.isEmpty { hidden.append(.manga) }
-        if NovelStore.shared.lists.isEmpty { hidden.append(.novels) }
+        // Novels/Manga stay findable once extras are unlocked (their welcome pages explain adding a source,
+        // #6091), and while the shelf still holds books even if every list was deleted.
+        if !extrasUnlocked, MangaStore.shared.repositories.isEmpty,
+           MangaStore.shared.favorites.isEmpty, MangaStore.shared.history.isEmpty { hidden.append(.manga) }
+        if !extrasUnlocked, NovelStore.shared.lists.isEmpty, NovelStore.shared.shelf.isEmpty { hidden.append(.novels) }
         // RSS is on the Sources page now (Sources › RSS); like Cloud Files, the section stays only so saved values read.
         hidden.append(.rss)
         return hidden
@@ -300,6 +305,19 @@ import TVCore
     /// them many times while drawing one frame. The stamp is the inputs, so a later frame reuses the row.
     /// Not observed: views fill these while drawing, and a write would draw every reader again.
     @ObservationIgnored private var siteListStamp = ""
+    /// `visibleHistory` and `visibleFavorites` as the last read left them, with what they were worked out from: the pages
+    /// read them many times while drawing one frame, and each read walked every history entry against every source.
+    /// Not observed, like the rows above: a write here would draw every reader again.
+    @ObservationIgnored private var visibleHistoryCache: (stamp: VisibleStamp, entries: [PlaybackHistoryEntry])?
+    @ObservationIgnored private var visibleFavoritesCache: (stamp: VisibleStamp, items: [FavoriteItem])?
+    /// The subscription's sources as `origin|sourceKey`, with the revision they were read at: the history entries and
+    /// favorites that name a source are looked up in it, instead of walking every source for each of them.
+    @ObservationIgnored private var presentSources: (revision: Int, keys: Set<String>)?
+    /// What a cached `visibleHistory` or `visibleFavorites` was worked out from. Both lists share one stamp, so a change
+    /// to either's inputs rebuilds both: cheap next to what they cost to work out.
+    private struct VisibleStamp: Equatable {
+        let history: Int, favorites: Int, hidden: Int, subscription: Int
+    }
     @ObservationIgnored private var cloudDrivesObserver: NSObjectProtocol?
     /// AList, WebDAV and Emby servers changed here: iCloud sync uploads them (#2884).
     @ObservationIgnored private var alistServersObserver: NSObjectProtocol?
@@ -317,14 +335,28 @@ import TVCore
     var allLiveSources: [LiveSource] { subscription?.lives ?? livePluginPlatforms.map(\.source) }
     /// Live TV's sources: the ones the viewer hasn't hidden.
     var liveSources: [LiveSource] { allLiveSources.filter { !hiddenLiveSources.contains($0) } }
+    /// The merged subscription's sources as `origin|sourceKey`, for the history entries and favorites that name one;
+    /// empty without a subscription.
+    private var presentSourceKeys: Set<String> {
+        if let cached = presentSources, cached.revision == subscriptionRevision { return cached.keys }
+        guard let config = subscription else { return [] }
+        let keys = Set(config.sites.map { "\($0.origin(or: config.origin).absoluteString)|\($0.sourceKey)" })
+        presentSources = (subscriptionRevision, keys)
+        return keys
+    }
     /// Playback history whose source is not hidden.
     var visibleHistory: [PlaybackHistoryEntry] {
-        playbackHistory.visibleEntries(hiding: hiddenSources) { [subscription] context in
+        let stamp = VisibleStamp(history: playbackHistory.revision, favorites: favorites.revision,
+                                 hidden: hiddenSources.revision, subscription: subscriptionRevision)
+        if let cached = visibleHistoryCache, cached.stamp == stamp { return cached.entries }
+        let present = presentSourceKeys
+        let entries = playbackHistory.visibleEntries(hiding: hiddenSources) { context in
             // A title shows under the address this device's subscription has, when it is watched under two (#2064).
             guard context.sourceKey != CloudFiles.sourceKey else { return true }
-            guard let config = subscription else { return false }
-            return config.sites.contains { $0.sourceKey == context.sourceKey && $0.origin(or: config.origin) == context.origin }
+            return present.contains("\(context.origin.absoluteString)|\(context.sourceKey)")
         }
+        visibleHistoryCache = (stamp, entries)
+        return entries
     }
     /// Continue Watching: the visible history but titles marked watched (#3833), which leave it until played again.
     var continueWatching: [PlaybackHistoryEntry] { visibleHistory.filter { !$0.isWatched } }
@@ -333,17 +365,21 @@ import TVCore
     /// Display-only, so re-enabling restores the titles. Live, music and cloud favorites have no subscription
     /// source to check and pass through.
     var visibleFavorites: [FavoriteItem] {
+        let stamp = VisibleStamp(history: playbackHistory.revision, favorites: favorites.revision,
+                                 hidden: hiddenSources.revision, subscription: subscriptionRevision)
+        if let cached = visibleFavoritesCache, cached.stamp == stamp { return cached.items }
         // Before a subscription has loaded nothing can be checked: hiding every favorite then flashed "No Favorites Yet".
-        guard let config = subscription else { return favorites.items }
-        // One lookup set per call, not a CatalogClient per favorite: the pages read this several times per update.
-        let present = Set(config.sites.map { "\($0.origin(or: config.origin).absoluteString)|\($0.sourceKey)" })
-        return favorites.items.filter { item in
+        guard subscription != nil else { return favorites.items }
+        let present = presentSourceKeys
+        let items = favorites.items.filter { item in
             switch item {
             case .video(let video): present.contains("\(video.origin.absoluteString)|\(video.sourceKey)")
             case .episode(let episode): present.contains("\(episode.video.origin.absoluteString)|\(episode.video.sourceKey)")
             default: true
             }
         }
+        visibleFavoritesCache = (stamp, items)
+        return items
     }
     /// `visibleFavorites`, of one kind.
     func visibleFavorites(_ kind: FavoriteKind) -> [FavoriteItem] { visibleFavorites.filter { $0.kind == kind } }
@@ -425,6 +461,12 @@ import TVCore
         playbackDefaults = library.playback
         playbackHistory = library.history
         profileFolder = library.folder
+        if defaults === UserDefaults.standard && !Self.isolated(defaults) {
+            // Comics are each profile's too (#7714, #7700). A comic source's own data is the device's, by its key: it
+            // stays while any profile still has the source.
+            MangaSources.profileRoots = { Profiles.shared.all.map { Profiles.shared.mangaStorage(for: $0).root } }
+            MangaStore.shared.open(Profiles.shared.mangaStorage(for: profile), defaults: library.defaults)
+        }
         // A saved launch page beats Watch Now; QA's forced section still overrides it later.
         launchSection = Self.savedLaunchSection(library.defaults.string(forKey: "launchSection"))
         pinnedSources = PinnedSources(defaults: library.playback)
@@ -564,6 +606,9 @@ import TVCore
         Profiles.shared.select(target)
         profile = Profiles.shared.current
         let library = Self.library(for: profile, base: baseDefaults)
+        // The profile's comics (#7714, #7700), before iCloud listens again below: the main profile's sync must only
+        // ever read the main profile's shelf and sources.
+        MangaStore.shared.open(Profiles.shared.mangaStorage(for: profile), defaults: library.defaults)
         defaults = library.defaults
         playbackDefaults = library.playback
         playbackHistory = library.history
@@ -592,6 +637,8 @@ import TVCore
         subscriptionAddress = ""; subscriptionName = ""; error = nil; notice = nil; importError = nil
         // The new lists' revisions can match the old ones', so the cached rows go by hand.
         rememberSiteLists("")
+        // The same goes for the history and favorites lists, worked out from these instances.
+        visibleHistoryCache = nil; visibleFavoritesCache = nil; presentSources = nil
         loadSubscriptions(resetting: true)
         launchSection = Self.savedLaunchSection(defaults.string(forKey: "launchSection"))
         section = openingSection
@@ -1528,7 +1575,9 @@ import TVCore
         "discover.autoplayTrailers": .bool, "discover.autoSearchSources": .bool, "favorites.discoverMovies": .bool,
         // Playback
         "playback.qualityDefault": .string, "player.playbackSpeed": .double, "player.fineSpeedControl": .bool, "player.controlsStyle": .string,
-        "player.skipAds": .bool, "player.showsTags": .bool, "live.playLastChannel": .bool, "videoSDRToHDRStrength": .string,
+        "player.skipAds": .bool, "player.showsTags": .bool, "live.playLastChannel": .bool, "live.mergePlaylists": .bool,
+        "videoSDRToHDRStrength": .string, "player.networkSpeed": .bool, "player.infoHideAfter": .double,
+        "player.bufferAhead": .int,
         "tmdbKeepSourceIntro": .bool, "subtitleSearchSeconds": .double, "watchPage.autoPlay": .bool, "watchPage.startsFullScreen": .bool,
         "watchPage.autoPlaySeries": .bool, "player.fullScreenOrientation": .string, "player.startsMuted": .bool,
         "downloads.portraitPlayback": .bool, "player.tags.look": .string, "player.tags.size": .string,
@@ -1649,11 +1698,22 @@ import TVCore
         document.settings = BackupSettings.read(.standard, keys: Self.backupSettings)
         document.settingsKeys = Self.backupSettings.keys.sorted()
         document.bookShelf = BackupShelves.books(NovelStore.shared.shelf)
-        document.comicFavorites = BackupShelves.comics(MangaStore.shared.favorites)
-        document.comicHistory = BackupShelves.comics(MangaStore.shared.history)
+        // Comics are each profile's (#7714, #7700): the main profile's in the document's own fields, where every build
+        // reads them (its sources below, with the other sources), each other profile's in its own entry.
+        let manga = MangaStore.shared
+        let mainComics = manga.backup(of: .main)
+        document.comicFavorites = mainComics.favorites
+        document.comicHistory = mainComics.history
+        if usesProfiles {
+            for index in document.profiles.indices {
+                guard let item = Profiles.shared.all.first(where: { $0.id == document.profiles[index].id }), !item.isMain else { continue }
+                document.profiles[index].comics = manga.backup(of: Profiles.shared.mangaStorage(for: item))
+            }
+        }
+        let mainSources = manga.sources(of: .main)
         return await Task.detached(priority: .utility) { [document] in
             var full = document
-            await BackupSources.snapshot(into: &full)
+            await BackupSources.snapshot(into: &full, comics: mainSources)
             return full
         }.value
     }
@@ -1675,6 +1735,8 @@ import TVCore
             // The colour theme is read once into ColorThemes; the restored choice shows at once, not at the next launch.
             ColorThemes.shared.choose(UserDefaults.standard.string(forKey: ColorThemes.key).flatMap(ColorTheme.init(rawValue:)) ?? .standard)
         }
+        // Other profiles' own comics (#7714, #7700), restored once their libraries are.
+        var profileComics: [(Profile, ProfileComics)] = []
         for backup in document.profiles {
             let target: Profile
             if !usesProfiles {
@@ -1687,6 +1749,7 @@ import TVCore
             } else {
                 target = Profiles.shared.add(named: backup.name)
             }
+            if usesProfiles, !target.isMain, let comics = backup.comics { profileComics.append((target, comics)) }
             report.subscriptions += backup.subscriptions.count
             report.favorites += backup.favorites.count + backup.musicCollections.count + backup.playlists.count
             report.history += backup.history.count
@@ -1711,12 +1774,16 @@ import TVCore
             NovelStore.shared.restoreShelf(document.bookShelf, mode: mode)
             report.books = document.bookShelf.count
         }
-        if parts.contains(.comics) {
-            MangaStore.shared.restoreShelf(favorites: document.comicFavorites, history: document.comicHistory, mode: mode)
-            report.comics = document.summary.comics
+        // Comics are each profile's (#7714, #7700): the document's own are the main profile's, whichever is open.
+        let manga = MangaStore.shared
+        await manga.restore(document.mainComics, into: .main, mode: mode, parts: parts.intersection([.comics]), report: &report)
+        for (target, comics) in profileComics {
+            await manga.restore(comics, into: Profiles.shared.mangaStorage(for: target), mode: mode,
+                                parts: parts.intersection([.comics, .comicSources]), report: &report)
         }
+        if parts.contains(.comics) { report.comics = document.summary.comics }
         await restoreSubscription()
-        await BackupSources.restore(document, mode: mode, report: &report)
+        await BackupSources.restore(document, mode: mode, report: &report, comics: manga.sources(of: .main))
         Diagnostics.shared.record(.info, "backup", "restored sources=\(report.sources) failed=\(report.failed.count)")
         return report
     }
@@ -1855,6 +1922,22 @@ import TVCore
         }
         let cloud = CloudFile(id: file.fileID, name: file.fileName, isFolder: false, size: file.size)
         playFile(cloud, in: CloudFilesFolder(drive: drive, id: file.folderID, name: file.folderName, files: [cloud]))
+        guard let channel = playing else { return }
+        let position = playbackHistory.entries.first { $0.context.episodeID == file.fileID && $0.context.episodeFlag == file.driveKey }?.position
+        Task { [weak self] in
+            guard let files = try? await CloudFiles.list(drive, folder: file.folderID), let self else { return }
+            if CloudFiles.isGone(file.fileID, from: files) { self.cloudFileGone(channel, name: file.fileName, stoppedAt: position) }
+        }
+    }
+
+    /// A saved Cloud Files file whose folder no longer holds it (#5464, #7767): the player is closed with a message
+    /// naming the file and where it stopped, in place of a generic playback error. Checked beside playback, from a
+    /// listing that runs anyway, so a file that is still there starts exactly as fast as before.
+    fileprivate func cloudFileGone(_ channel: Channel, name: String, stoppedAt position: Double?) {
+        guard playing == channel else { return }
+        Diagnostics.shared.record(.info, "files", "saved file gone from its folder")
+        playing = nil
+        error = CloudFiles.goneMessage(name, stoppedAt: position)
     }
 
     /// The Watch Now source row: pinned, then built-in, then the Telegram group, then the sources
@@ -2377,11 +2460,16 @@ import TVCore
                 }
                 let resolved = try await client.playback(episode)
                 guard !Task.isCancelled, self.playing == channel else { return }
+                // Where it is now, not where it was when the source was tapped: resolving the other
+                // source can take twenty seconds, and the video played on meanwhile — resuming at the
+                // tapped position replayed those seconds. The tapped position is only a fallback.
+                let fresh = PlaybackSession.current?.currentSeconds
+                let resumeAt = fresh.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil } ?? position
                 // Where it was: the same episode goes on from there; a film or episode that only matched by its place starts over.
                 let sameNumber = current.flatMap { TMDBMatch.episodeNumber($0.name) } != nil || playingEpisodes.count <= 1
                 PlaybackSession.current?.saveHistory()
                 let next = self.catalogChannel(resolved, video: video, episode: episode, client: client,
-                                               resumePosition: sameNumber ? position : nil)
+                                               resumePosition: sameNumber ? resumeAt : nil)
                 if let scope = next.historyContext?.id {
                     let page = self.switchedSourceScopes[context.id] ?? context.id
                     if self.watchPageScopes.contains(page) || self.watchPageScopes.contains(context.id) {
@@ -2706,6 +2794,9 @@ extension Store {
         playing = channel
         Task { [weak self] in
             guard let files = try? await CloudFiles.list(drive, folder: context.videoID), let self, self.playing == channel else { return }
+            if CloudFiles.isGone(context.episodeID, from: files) {
+                return self.cloudFileGone(channel, name: context.episodeName, stoppedAt: entry.position)
+            }
             let kind = CloudFile.kind(of: context.episodeName)
             self.filesFolder = CloudFilesFolder(drive: drive, id: context.videoID, name: context.videoName,
                                                 files: files.filter { $0.kind == kind && drive.plays($0) },
