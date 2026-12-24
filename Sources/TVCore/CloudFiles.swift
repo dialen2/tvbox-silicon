@@ -28,13 +28,18 @@ public struct CloudFile: Identifiable, Hashable, Codable, Sendable {
     public enum Kind: Sendable { case folder, video, audio, image, subtitle, other }
     public var kind: Kind { isFolder ? .folder : Self.kind(of: name) }
     public var isPlayable: Bool { kind == .video || kind == .audio }
+    /// A book the novel reader imports (TXT/EPUB/PDF, `NovelLocalBook`): in Cloud Files it
+    /// was dimmed and did nothing, though the same file picked locally reads (#3428).
+    public var isBook: Bool { !isFolder && NovelLocalBook.Format.from(name: name) != nil }
 
     public static func kind(of name: String) -> Kind {
-        switch (name as NSString).pathExtension.lowercased() {
+        // The comic reader's own set (#9121): an AVIF, HEIF or TIFF picture in a drive was "other" and
+        // couldn't be opened, while the same file inside a comic archive read as a page.
+        if ComicNames.imageExtensions.contains((name as NSString).pathExtension.lowercased()) { return .image }
+        return switch (name as NSString).pathExtension.lowercased() {
         case "mp4", "m4v", "mov", "mkv", "ts", "m2ts", "mts", "avi", "flv", "f4v", "wmv", "webm", "rmvb", "rm",
              "mpg", "mpeg", "3gp", "vob", "m3u8", "iso": .video
-        case "mp3", "m4a", "aac", "flac", "wav", "aif", "aiff", "ape", "ogg", "opus", "wma": .audio
-        case "jpg", "jpeg", "png", "gif", "webp", "heic", "bmp": .image
+        case "mp3", "m4a", "m4b", "aac", "flac", "wav", "aif", "aiff", "ape", "ogg", "opus", "wma": .audio
         case "srt", "ass", "ssa", "vtt", "sub": .subtitle
         default: .other
         }
@@ -44,7 +49,7 @@ public struct CloudFile: Identifiable, Hashable, Codable, Sendable {
 
     /// Containers Apple devices open as they are.
     static func playsNatively(_ name: String) -> Bool {
-        ["mp4", "m4v", "mov", "ts", "m2ts", "mts", "m3u8", "mp3", "m4a", "aac", "flac", "wav", "aif", "aiff"]
+        ["mp4", "m4v", "mov", "ts", "m2ts", "mts", "m3u8", "mp3", "m4a", "m4b", "aac", "flac", "wav", "aif", "aiff"]
             .contains((name as NSString).pathExtension.lowercased())
     }
 
@@ -288,12 +293,33 @@ public enum CloudFiles {
     public static func subtitles(beside channel: Channel) async -> [ExternalSubtitle] {
         guard let context = channel.historyContext, context.sourceKey == sourceKey, let drive = drive(key: context.episodeFlag),
               let files = try? await list(drive, folder: context.videoID) else { return [] }
-        var found = subtitles(files, in: drive)
+        let inner = await subtitles(inSubfoldersOf: files, in: drive)
+        return boundedSubtitles(subtitles(files, in: drive) + inner)
+    }
+
+    /// Only the subtitle files in a channel folder's `Subs` or `字幕` subfolders (#8779), listed now. A video
+    /// opened from its folder's listing already carries that folder's own subtitle files, so the listing path
+    /// never looked in the subfolders: one subtitle beside the episodes hid every one kept in `Subs`. This is
+    /// that missing half, on its own so the folder's own files are not offered twice. Same bounds as
+    /// `subtitles(beside:)`: exact names, one level down, at most four subfolders, a subfolder that won't list
+    /// is skipped. Empty for any other channel.
+    public static func subtitlesInSubfolders(beside channel: Channel) async -> [ExternalSubtitle] {
+        guard let context = channel.historyContext, context.sourceKey == sourceKey, let drive = drive(key: context.episodeFlag),
+              let files = try? await list(drive, folder: context.videoID) else { return [] }
+        return await subtitles(inSubfoldersOf: files, in: drive)
+    }
+
+    private static func subtitles(inSubfoldersOf files: [CloudFile], in drive: CloudFilesDrive) async -> [ExternalSubtitle] {
+        var found: [ExternalSubtitle] = []
         for folder in subtitleFolders(files) {
             if let inner = try? await list(drive, folder: folder.id) { found += subtitles(inner, in: drive) }
         }
-        // The same file listed twice (a drive naming a subfolder's file as the folder's own) is offered once, and
-        // a season's worth of languages stays bounded however many files the subfolders hold.
+        return boundedSubtitles(found)
+    }
+
+    /// The same file listed twice (a drive naming a subfolder's file as the folder's own) is offered once, and
+    /// a season's worth of languages stays bounded however many files the subfolders hold.
+    static func boundedSubtitles(_ found: [ExternalSubtitle]) -> [ExternalSubtitle] {
         var seen: Set<URL> = []
         return Array(found.filter { seen.insert($0.url).inserted }.prefix(500))
     }
@@ -326,6 +352,29 @@ public enum CloudFiles {
         case .alist(let server): return try await AList.shared.link(server, path: id, name: name)
         case .local(let folder): return try await LocalFolders.source(folder, path: id, name: name)
         }
+    }
+
+    /// A cloud file's bytes, bounded: for importing a book from a drive (#3428). The size
+    /// the drive lists is checked first, and the read itself stops at the same limit, so a
+    /// drive that understates a file cannot fill memory. Headers stay on this request.
+    public static func download(_ file: CloudFile, in drive: CloudFilesDrive, limit: Int = NovelLocalBook.Limits.file) async throws -> Data {
+        guard file.size <= limit else { throw URLError(.dataLengthExceedsMaximum) }
+        var components = URLComponents()
+        components.scheme = scheme; components.host = "file"
+        components.queryItems = [URLQueryItem(name: "drive", value: drive.key),
+                                 URLQueryItem(name: "id", value: file.id),
+                                 URLQueryItem(name: "name", value: file.name)]
+        guard let address = components.url else { throw TVError.invalidURL }
+        let resolved = try await source(address)
+        var request = URLRequest(url: resolved.url)
+        for (name, value) in resolved.headers { request.setValue(value, forHTTPHeaderField: name) }
+        let (data, response) = try await BoundedHTTPData.load(request, session: .shared, maximumBytes: limit) { response in
+            if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                throw TVError.http(http.statusCode)
+            }
+        }
+        _ = response
+        return data
     }
 
     /// The address AVPlayer opens for a `tvbox-files:` address: the file streamed from its drive.
