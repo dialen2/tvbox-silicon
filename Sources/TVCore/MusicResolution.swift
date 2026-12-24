@@ -36,20 +36,34 @@ public struct MusicProber: Sendable {
         let settled = result.map { $0.format.codec != .unknown && $0.duration != nil } ?? false
         if !settled, let inspector {
             let left = Self.timeout - Date().timeIntervalSince(start)
-            if left > 0.3, let deep = try? await MusicHTTP.withTimeout(left, { try await inspector(stream) }) {
-                if var header = result {
-                    if header.format.codec == .unknown { header.format = deep.format }
-                    header.format.sampleRate = header.format.sampleRate ?? deep.format.sampleRate
-                    header.format.bitDepth = header.format.bitDepth ?? deep.format.bitDepth
-                    header.duration = header.duration ?? deep.duration
-                    header.evidence.formUnion(deep.evidence)
-                    result = header
-                } else {
-                    result = deep
-                }
+            if left > 0.3 {
+                do {
+                    let deep = try await MusicHTTP.withTimeout(left) { try await inspector(stream) }
+                    if var header = result {
+                        if header.format.codec == .unknown { header.format = deep.format }
+                        header.format.sampleRate = header.format.sampleRate ?? deep.format.sampleRate
+                        header.format.bitDepth = header.format.bitDepth ?? deep.format.bitDepth
+                        header.duration = header.duration ?? deep.duration
+                        header.evidence.formUnion(deep.evidence)
+                        result = header
+                    } else {
+                        result = deep
+                    }
+                } catch let error as MusicProviderError {
+                    // The decoder saying "not playable" is evidence too: a playlist naming no codec Music
+                    // knows, whose segments this device may truly not play, must not pass on its text
+                    // alone. A named codec stands — the decoder's subrequests can be refused (a CDN
+                    // wanting the extension's browser User-Agent) for a stream the player plays — and a
+                    // timeout or a network failure leaves the playlist evidence standing, as it did the
+                    // header's.
+                    if case .unsupportedFormat = error, result?.format.codec == .unknown { throw error }
+                } catch {}
             }
         }
-        guard var result, result.format.codec != .unknown else {
+        // An unnamed codec passes only on evidence the device can play the stream anyway: an HLS media
+        // playlist read as text, or the decoder's own playable verdict. A header alone naming no codec
+        // (an unfamiliar MP4 entry the decoder never confirmed) is still turned away.
+        guard var result, result.format.codec != .unknown || !result.evidence.isDisjoint(with: [.playlist, .decoder]) else {
             throw MusicProviderError.unsupportedFormat("unrecognized audio header")
         }
         result.byteLength = total
@@ -82,6 +96,7 @@ public struct MusicProber: Sendable {
             let size = Int(bytes[6] & 0x7F) << 21 | Int(bytes[7] & 0x7F) << 14 | Int(bytes[8] & 0x7F) << 7 | Int(bytes[9] & 0x7F)
             offset = 10 + size + (bytes[5] & 0x10 != 0 ? 10 : 0)
         }
+        if offset == 0, let playlist = hlsPlaylist(data) { return playlist }
         guard bytes.count >= offset + 4 else { return nil }
         if bytes[offset..<offset + 4] == [0x66, 0x4C, 0x61, 0x43] { return flac(bytes, at: offset + 4) }
         if offset == 0, bytes.count >= 12, bytes[0..<4] == [0x52, 0x49, 0x46, 0x46], bytes[8..<12] == [0x57, 0x41, 0x56, 0x45] { return wav(bytes) }
@@ -90,6 +105,89 @@ public struct MusicProber: Sendable {
             return mp4(bytes)
         }
         return mpeg(bytes, at: offset, totalLength: totalLength)
+    }
+
+    /// An HLS playlist read as text. A multivariant playlist's variants name their audio in `CODECS`
+    /// (#6981), and reading that here matters when the decoder cannot: an extension may wrap the master
+    /// playlist itself while its variant, key and segments sit on a CDN that answers the decoder's
+    /// subrequests — which do not carry the extension's browser User-Agent — with 403, so `isPlayable`
+    /// comes back false for a stream the player plays, and with no header evidence the song was turned
+    /// away as an unsupported format. A named codec is evidence the decoder's failure does not override
+    /// (see `probe`); a variant naming nothing Music knows (`ac-3`, a picture codec alone, no `CODECS`)
+    /// stays unknown, and the decoder's verdict still decides it. A media playlist has no variants and
+    /// lists no tracks before it plays, so the playlist itself is the evidence and its codec stays
+    /// unknown — a .ts segment is usually AAC but need not be, and segment names are not evidence — so
+    /// the label reads "Quality to be confirmed" and lossless-only still turns it away. Its duration is
+    /// the EXTINF sum only when the list ends in the bytes read (#EXT-X-ENDLIST): a live or truncated
+    /// list's sum is a window, not the song, and its length stays unknown. A multivariant playlist
+    /// states no duration of its own; the decoder's, or the extension's stated one, still fills it in.
+    static func hlsPlaylist(_ data: Data) -> MusicProbeResult? {
+        // The magic first, so binary headers never pay for a text decode.
+        let magic = Data("#EXTM3U".utf8)
+        guard data.starts(with: magic) || data.starts(with: Data([0xEF, 0xBB, 0xBF]) + magic),
+              let text = String(data: data, encoding: .utf8) else { return nil }
+        var lines = text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
+        if lines.first?.hasPrefix("\u{FEFF}") == true { lines[0] = String(lines[0].dropFirst()) }
+        guard lines.first == "#EXTM3U" else { return nil }
+        let variants = lines.filter { $0.hasPrefix("#EXT-X-STREAM-INF:") || $0 == "#EXT-X-STREAM-INF" }
+        var seconds = 0.0, lengths = 0, segments = 0, ended = false, lengthsKnown = true
+        for line in lines.dropFirst() {
+            if line.hasPrefix("#EXTINF:") {
+                lengths += 1
+                let value = Double(line.dropFirst("#EXTINF:".count).prefix { $0 != "," }.trimmingCharacters(in: .whitespaces))
+                if let value, value > 0, value.isFinite { seconds += value } else { lengthsKnown = false }
+            } else if line == "#EXT-X-ENDLIST" {
+                ended = true
+            } else if !line.isEmpty, !line.hasPrefix("#") {
+                segments += 1
+            }
+        }
+        if !variants.isEmpty {
+            // A variant with no address after it is no stream; the first variant naming a known audio
+            // codec names it, as the decoder's variant reading does.
+            guard segments > 0 else { return nil }
+            let codec = variants.lazy.compactMap { variantCodecs($0) }.joined()
+                .map(playlistCodec).first { $0 != .unknown } ?? .unknown
+            return MusicProbeResult(format: MusicAudioFormat(codec: codec), duration: nil, evidence: [.playlist])
+        }
+        guard lengths > 0, segments > 0 else { return nil }
+        return MusicProbeResult(format: MusicAudioFormat(codec: .unknown),
+                                duration: ended && lengthsKnown && seconds > 0 ? seconds : nil, evidence: [.playlist])
+    }
+
+    /// The `CODECS` list of one `#EXT-X-STREAM-INF` line, split at its commas; nil when it states none.
+    /// The value is quoted because it holds commas, so it runs to the closing quote, not the next comma.
+    static func variantCodecs(_ line: String) -> [String]? {
+        guard let name = line.range(of: "CODECS="),
+              name.lowerBound == line.startIndex || ":,".contains(line[line.index(before: name.lowerBound)])
+        else { return nil }
+        let rest = line[name.upperBound...]
+        let value: Substring
+        if rest.first == "\"" {
+            guard let close = rest.dropFirst().firstIndex(of: "\"") else { return nil }
+            value = rest[rest.index(after: rest.startIndex)..<close]
+        } else {
+            value = rest.prefix { $0 != "," }
+        }
+        let codecs = value.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+        return codecs.isEmpty ? nil : codecs
+    }
+
+    /// The codec one `CODECS` entry names; `.unknown` for one Music doesn't name, picture codecs included.
+    /// `mp4a.40.<n>` is MPEG-4 Audio by object type: the AAC family (2 LC, 5 HE-AAC, 29 HE-AAC v2, …)
+    /// and 33, Layer 3; the other object types (CELP, HVXC, ALS, …) are not guessed at.
+    static func playlistCodec(_ entry: String) -> MusicCodec {
+        let entry = entry.lowercased()
+        switch entry {
+        case "alac": return .alac
+        case "flac": return .flac
+        case "opus": return .opus
+        case "vorbis": return .vorbis
+        case "mp3", ".mp3", "mp4a.67", "mp4a.69", "mp4a.6b", "mp4a.40.33": return .mp3
+        default:
+            guard entry.hasPrefix("mp4a.40."), let object = Int(entry.dropFirst("mp4a.40.".count)) else { return .unknown }
+            return [1, 2, 3, 4, 5, 6, 17, 19, 20, 22, 23, 29, 38].contains(object) ? .aac : .unknown
+        }
     }
 
     /// A fast-start M4A already holds its audio description and length in the prefix just read. Opening the same
@@ -270,7 +368,13 @@ public enum AVFoundationMusicInspector {
             if let codec = try? await variantCodec(of: asset) {
                 return MusicProbeResult(format: MusicAudioFormat(codec: codec), duration: seconds, evidence: [.decoder])
             }
-            throw MusicProviderError.unsupportedFormat("no audio track")
+            // A media playlist has no variants, and a multivariant one may name no known codec; either way
+            // the decoder just said it can play this. Name no codec rather than guess one. A file with a
+            // picture and no sound is still no song.
+            if let video = try? await asset.loadTracks(withMediaType: .video), !video.isEmpty {
+                throw MusicProviderError.unsupportedFormat("no audio track")
+            }
+            return MusicProbeResult(format: MusicAudioFormat(codec: .unknown), duration: seconds, evidence: [.decoder])
         }
         let basic = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee
         let codec = Self.codec(CMFormatDescriptionGetMediaSubType(description))

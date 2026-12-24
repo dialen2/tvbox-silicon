@@ -585,6 +585,31 @@ private struct SourcesProvider: MusicStreamAlternatives {
     }
 }
 
+@Test func spiderSongNamesAndRemarksGiveTitleArtistAndLength() {
+    // #8429: a spider song named "title - artist" whose remarks hold only the length read its artist as
+    // "3:45", which no catalog could match, so it never got lyrics. The name splits, the remark is the length.
+    #expect(MusicSpiderItems.artists("3:45") == [] && MusicSpiderItems.duration("3:45") == 225)
+    let named = MusicSpiderItems.split("晴天 - 周杰伦", credited: MusicSpiderItems.artists("3:45"))
+    #expect(named.title == "晴天" && named.artists == ["周杰伦"])
+    // Reversed, when the credited artist says so; a quality remark is not an artist either.
+    #expect(MusicSpiderItems.artists("无损") == [])
+    let reversed = MusicSpiderItems.split("周杰伦 - 晴天", credited: ["周杰伦"])
+    #expect(reversed.title == "晴天" && reversed.artists == ["周杰伦"])
+    // A version suffix stays in the title, and the credited artist stands.
+    let live = MusicSpiderItems.split("晴天 - Live", credited: MusicSpiderItems.artists("周杰伦 · 网易云"))
+    #expect(live.title == "晴天 - Live" && live.artists == ["周杰伦"])
+    // A playlist episode whose title itself holds a dash still names its artist.
+    let episode = MusicSpiderItems.split("Love - Story - Taylor Swift", credited: [])
+    #expect(episode.title == "Love - Story" && episode.artists == ["Taylor Swift"])
+    let remaster = MusicSpiderItems.split("Song - Remastered 2011", credited: ["X"])
+    #expect(remaster.title == "Song - Remastered 2011" && remaster.artists == ["X"])
+    let dj = MusicSpiderItems.split("歌名 - DJ阿卓", credited: [])
+    #expect(dj.title == "歌名" && dj.artists == ["DJ阿卓"])
+    #expect(MusicSpiderItems.split("歌名 - DJ版", credited: []).title == "歌名 - DJ版")
+    #expect(MusicSpiderItems.artists("911") == ["911"])
+    #expect(MusicSpiderItems.artists("FLAC") == [] && MusicSpiderItems.duration("1:02:03") == 3723)
+}
+
 @Test func spiderCoverNeedsTheMatchingRecordingLength() async {
     let art = URL(string: "https://example.org/cover.jpg")!
     let catalog = FakeCatalog(platform: .netease) { _ in
@@ -1493,9 +1518,85 @@ private final class PlaylistOrigin: @unchecked Sendable {
     let song = ResolvedMusicStream(url: origin.url.appending(path: "master.m3u8"))
     let result = try await MusicProber(transport: URLSessionMusicTransport()).probe(song, expected: 30)
     #expect(result.format.codec == .aac)
-    #expect(result.evidence == [.decoder])
+    // The playlist's own CODECS names it now; the decoder still supplies the duration.
+    #expect(result.evidence == [.playlist, .decoder])
     #expect(abs((result.duration ?? 0) - 30) < 0.5)
     #expect(result.completeness == .complete)
+}
+
+@Test func probeKeepsAMasterPlaylistWhoseVariantsNameTheCodecWhenTheDecoderIsRefused() async throws {
+    // An extension wraps the master playlist while its variant, key and segments sit on a CDN that
+    // answers the decoder's subrequests — without the extension's browser User-Agent — with 403, so
+    // isPlayable is false for a stream the player plays. The variants name AAC in CODECS, and that
+    // named codec is not overridden by the decoder's refusal.
+    let master = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-STREAM-INF:BANDWIDTH=139585,CODECS=\"mp4a.40.2\"\nmedia.m3u8\n"
+    let origin = try await PlaylistOrigin.start(["/master.m3u8": master])
+    let song = ResolvedMusicStream(url: origin.url.appending(path: "master.m3u8"))
+    let refused = MusicProber(transport: URLSessionMusicTransport(),
+                              inspector: { _ in throw MusicProviderError.unsupportedFormat("not playable here") })
+    let result = try await refused.probe(song, expected: 30)
+    #expect(result.format.codec == .aac)
+    #expect(result.evidence == [.playlist])
+    #expect(result.duration == nil && result.completeness == .unknown)
+    // A media playlist names no codec, so the decoder's refusal still decides it: its segments may
+    // truly be audio this device can't play, and its text alone does not pass it.
+    let media = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\na.ts\n#EXT-X-ENDLIST\n"
+    let mediaOrigin = try await PlaylistOrigin.start(["/media.m3u8": media])
+    let mediaSong = ResolvedMusicStream(url: mediaOrigin.url.appending(path: "media.m3u8"))
+    await #expect(throws: MusicProviderError.unsupportedFormat("not playable here")) {
+        try await refused.probe(mediaSong, expected: 6)
+    }
+}
+
+@Test func masterPlaylistSniffingNamesTheCodecItsVariantsState() {
+    func sniffed(_ codecs: String?) -> MusicProbeResult? {
+        let attribute = codecs.map { ",CODECS=\"\($0)\"" } ?? ""
+        let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=139585\(attribute)\nmedia.m3u8\n"
+        return MusicProber.sniff(Data(master.utf8), totalLength: nil)
+    }
+    // The AAC object types, HE-AAC and HE-AAC v2 among them; a picture codec beside it is passed over.
+    for entry in ["mp4a.40.2", "mp4a.40.5", "mp4a.40.29", "avc1.640028,mp4a.40.2"] {
+        #expect(sniffed(entry)?.format.codec == .aac && sniffed(entry)?.evidence == [.playlist])
+    }
+    #expect(sniffed("alac")?.format.codec == .alac)
+    #expect(sniffed("fLaC")?.format.codec == .flac)
+    #expect(sniffed("opus")?.format.codec == .opus)
+    #expect(sniffed("mp4a.40.33")?.format.codec == .mp3)
+    // Nothing Music names — AC-3, a picture alone, no CODECS at all — stays unknown for the decoder
+    // to decide, and a variant with no address after it is no stream.
+    for entry in (["ac-3", "avc1.640028", nil] as [String?]) {
+        #expect(sniffed(entry)?.format.codec == .unknown && sniffed(entry)?.evidence == [.playlist])
+    }
+    let addressless = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=139585,CODECS=\"mp4a.40.2\"\n"
+    #expect(MusicProber.sniff(Data(addressless.utf8), totalLength: nil) == nil)
+}
+
+@Test func probeTakesAnHLSMediaPlaylistWithoutNamingItsCodec() async throws {
+    // The same song as a media playlist alone, as a music extension returns it: no variants to name the
+    // codec and no tracks before it plays, so it was turned away as an unsupported format although the
+    // player plays it. The playlist's own EXTINF lengths give the duration; the codec stays unknown
+    // rather than guessed AAC from the .ts segment names.
+    let media = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n"
+        + (0..<5).map { "#EXTINF:6.0,\nsegment\($0).ts\n" }.joined() + "#EXT-X-ENDLIST\n"
+    let origin = try await PlaylistOrigin.start(["/media.m3u8": media])
+    let song = ResolvedMusicStream(url: origin.url.appending(path: "media.m3u8"))
+    let result = try await MusicProber(transport: URLSessionMusicTransport()).probe(song, expected: 30)
+    #expect(result.format.codec == .unknown && !result.format.isLossless)
+    #expect(result.evidence.contains(.playlist))
+    #expect(abs((result.duration ?? 0) - 30) < 0.5)
+    #expect(result.completeness == .complete)
+}
+
+@Test func mediaPlaylistSniffingNeedsAnEndedListForItsDuration() {
+    let ended = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\na.ts\n#EXTINF:4.5,\nb.ts\n#EXT-X-ENDLIST\n"
+    let sniffed = MusicProber.sniff(Data(ended.utf8), totalLength: nil)
+    #expect(sniffed?.format.codec == .unknown && sniffed?.evidence == [.playlist])
+    #expect(abs((sniffed?.duration ?? 0) - 10.5) < 0.001)
+    // Without the end of the list the EXTINF sum is a window, not the song: the length stays unknown.
+    let live = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\na.ts\n"
+    #expect(MusicProber.sniff(Data(live.utf8), totalLength: nil)?.duration == nil)
+    // Anything that is not a playlist at all sniffs as nothing.
+    #expect(MusicProber.sniff(Data("<html>".utf8), totalLength: nil) == nil)
 }
 
 @Test func formatIDsNameTheirCodecs() {
