@@ -3685,10 +3685,19 @@ struct SectionVisibilitySettingsView: View {
         SettingsPage(title: L10n.text("Hide or Show Sections"), symbol: "eye.slash.fill", glassCards: true) {
             SettingsGroup(footer: L10n.text("Choose the sections the tab bar and More show. Settings always stays.")) {
                 ForEach(listed) { section in
-                    Toggle(isOn: Binding(get: { !store.userHiddenSections.contains(section) },
-                                         set: { on in
-                                             if on { store.userHiddenSections.remove(section) } else { store.userHiddenSections.insert(section) }
-                                         })) {
+                    Toggle(isOn: section == .festival ? holidays(in: tabs) : Binding(
+                        get: { !store.userHiddenSections.contains(section) },
+                        set: { on in
+                            if on { store.userHiddenSections.remove(section) } else { store.userHiddenSections.insert(section) }
+                        })) {
+                        FormLabel(symbol: section.icon, tint: section.glyphTint, title: section.title)
+                    }
+                    .settingsSwitch()
+                    .accessibilityIdentifier("settings.sections." + section.rawValue)
+                }
+                // The website's tabs on now: hiding one is remembered for that tab, not for the next one.
+                ForEach(Array(zip(AppSection.activities, Festivals.shared.activities)), id: \.1.id) { section, activity in
+                    Toggle(isOn: Binding(get: { Festivals.shared.isShown(activity) }, set: { Festivals.shared.show(activity, $0) })) {
                         FormLabel(symbol: section.icon, tint: section.glyphTint, title: section.title)
                     }
                     .settingsSwitch()
@@ -3696,6 +3705,14 @@ struct SectionVisibilitySettingsView: View {
                 }
             }
         }
+    }
+    /// The Holidays switch is Holiday Page (Settings › Color Theme), which places its tab: off, or back where it was in
+    /// the tab order (#9490).
+    private func holidays(in tabs: PhoneTabs) -> Binding<Bool> {
+        Binding(get: { Festivals.shared.placement.tab != nil }, set: { on in
+            let place = tabs.bar.firstIndex(of: .festival)
+            Festivals.shared.placement = !on ? .off : place.map { $0 == 0 ? .first : .last } ?? .more
+        })
     }
 }
 #endif
@@ -4054,6 +4071,17 @@ struct SubscriptionDetailView: View {
                 else if let failure { Text(L10n.text("Couldn't refresh: %@", failure)) }
                 else if let copy { Text(L10n.text("Sources: %lld · Live playlists: %lld", copy.sites.count, copy.lives.count)) }
             }
+            if let copy, !copy.sites.isEmpty {
+                Section {
+                    LabeledContent {
+                        Text(Self.signInMethod(copy.sites)).foregroundStyle(.secondary)
+                    } label: {
+                        FormLabel(symbol: "key.fill", tint: .orange, title: L10n.text("Cloud Drive Sign-In"))
+                    }
+                } footer: {
+                    Text(Self.signInMethodNote(copy.sites))
+                }
+            }
             // A live subscription's playlists open their channels from here (#6580): after subscribing, watching meant
             // a trip to the Live tab, which is not even on the tab bar when the viewer hid it.
             if let lives = copy?.lives, !lives.isEmpty {
@@ -4098,6 +4126,31 @@ struct SubscriptionDetailView: View {
         }
         #endif
     }
+    /// How this subscription's sources sign in to cloud drives (#9204): through the app's unified
+    /// sign-in (`ENV`), their own config center (JAR / CatPawOpen), or both in a mixed list.
+    static func signInMethod(_ sites: [Site]) -> String {
+        let unified = sites.contains { DriveAccess.applies(to: $0) && !$0.isCatPawOpen }
+        let own = sites.contains { $0.runtime == .jar || $0.isCatPawOpen }
+        switch (unified, own) {
+        case (true, true): return L10n.text("Unified and Source's Own")
+        case (true, false): return L10n.text("Unified Cloud Drive Sign-In")
+        case (false, true): return L10n.text("Source's Own Sign-In")
+        case (false, false): return L10n.text("No Cloud Drive Sign-In")
+        }
+    }
+
+    static func signInMethodNote(_ sites: [Site]) -> String {
+        let unified = sites.contains { DriveAccess.applies(to: $0) && !$0.isCatPawOpen }
+        let own = sites.contains { $0.runtime == .jar || $0.isCatPawOpen }
+        if own, !unified {
+            return L10n.text("These sources don't read the unified cloud drive sign-in or Source Variables. Sign in from the source's own config center.")
+        }
+        if own {
+            return L10n.text("Python and JavaScript sources use the unified sign-in; JAR and CatPawOpen sources sign in from their own config center.")
+        }
+        return L10n.text("These sources read the sign-in from Cloud Drive Accounts, as allowed in Source Variables.")
+    }
+
     /// Saves the draft if it is a new address, else puts the old address back. Nothing happens for
     /// an empty or unchanged draft, so a stray commit can never clear the address.
     private func commitDraftIfChanged() {
@@ -5420,6 +5473,12 @@ struct TVSubscriptionPage: View {
                 // Reload this list alone, keeping the others' copies (#2198).
                 TVSettingsAction(title: L10n.text("Refresh"), busy: store.importing) { Task { await store.refreshSubscription(current) } }
                     .disabled(store.importing || !current.enabled)
+            }
+            if let copy, !copy.sites.isEmpty {
+                TVSettingsSection(title: L10n.text("Cloud Drive Sign-In"),
+                                  footer: SubscriptionDetailView.signInMethodNote(copy.sites)) {
+                    TVSettingsRowLabel(title: SubscriptionDetailView.signInMethod(copy.sites)) { EmptyView() }
+                }
             }
             // A live subscription's playlists open their channels from here too (#6580).
             if let lives = copy?.lives, !lives.isEmpty {
