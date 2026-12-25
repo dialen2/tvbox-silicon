@@ -652,6 +652,13 @@ public struct MusicExtensionCatalog: MusicCatalogSource, MusicCollectionSource, 
         try await each("search") { item in try await songs(item, query: query, page: page) }
     }
 
+    /// One extension's own search (#9161): only that extension is asked, and only while it is
+    /// enabled, as in the merged catalog.
+    public func search(extensionID: String, query: String, page: Int = 1) async throws -> [MusicTrack] {
+        guard let item = library.item(extensionID), item.enabled else { return [] }
+        return try await songs(item, query: query, page: page)
+    }
+
     /// One extension's songs for `query`; none from one that can't search.
     func songs(_ item: MusicExtension, query: String, page: Int = 1) async throws -> [MusicTrack] {
         guard item.has("search") else { return [] }

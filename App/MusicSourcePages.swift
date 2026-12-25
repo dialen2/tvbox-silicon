@@ -630,8 +630,15 @@ struct MusicExtensionsPageContent: View {
 struct MusicExtensionDetail: View {
     let model: MusicExtensionsModel
     let id: String
+    @Environment(Store.self) private var store
     @Environment(\.dismiss) private var dismiss
     @State private var confirmsRemove = false
+    /// Searching this extension alone (#9161).
+    @State private var query = ""
+    @State private var results: [MusicTrack] = []
+    @State private var searching = false
+    @State private var searchError: String?
+    @State private var searched = false
 
     static func byline(_ item: MusicExtension) -> String {
         [item.version.isEmpty ? nil : L10n.text("Version %@", item.version), item.author.isEmpty ? nil : item.author]
@@ -670,6 +677,29 @@ struct MusicExtensionDetail: View {
                             .textSelection(.enabled)
                     }
                 }
+                if item.has("search") {
+                    SettingsGroup(title: L10n.text("Search This Extension"),
+                                  footer: item.enabled ? searchError : L10n.text("Turn this extension on to search it.")) {
+                        HStack(spacing: 10) {
+                            TextField(L10n.text("Song or artist"), text: $query)
+                                .autocorrectionDisabled()
+                                .onSubmit { search(item) }
+                                .accessibilityIdentifier("music.extension.search.field")
+                            Button(L10n.text("Search")) { search(item) }
+                                .disabled(!item.enabled || searching || query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                .accessibilityIdentifier("music.extension.search")
+                        }
+                        if searching { ProgressView() }
+                        else if searched, results.isEmpty, searchError == nil {
+                            Text(L10n.text("No songs found.")).foregroundStyle(.secondary)
+                        }
+                        ForEach(results) { track in
+                            MusicTrackRow(track: track) {
+                                store.music.play(MusicQueue(tracks: results, start: results.firstIndex(of: track) ?? 0, source: item.name))
+                            }
+                        }
+                    }
+                }
                 // musicdl (Python) extensions have no `ENV` path.
                 if item.format != .musicdl {
                     SettingsGroup(footer: L10n.text("The values and cookies you saved in Source Variables for All Subscriptions. The app sends cookies only to their own sites; the extension can't read them.")) {
@@ -686,6 +716,27 @@ struct MusicExtensionDetail: View {
                     }
                 }
             }
+        }
+    }
+}
+
+extension MusicExtensionDetail {
+    /// Asks this extension alone; a newer search replaces the older one's answer.
+    func search(_ item: MusicExtension) {
+        let words = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard item.enabled, !words.isEmpty, !searching else { return }
+        searching = true
+        searchError = nil
+        Task { @MainActor in
+            do {
+                results = try await MusicExtensionCatalog().search(extensionID: item.id, query: words)
+                searched = true
+            } catch {
+                results = []
+                searched = true
+                searchError = error.localizedDescription
+            }
+            searching = false
         }
     }
 }
