@@ -1,0 +1,117 @@
+name: macOS build (unsigned)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or SHA to compile (empty = this branch)
+        required: false
+        type: string
+      platform:
+        description: Platform to compile
+        required: true
+        default: ios
+        type: choice
+        options: [ios, macos, tvos]
+      aether:
+        description: Build AetherEngine too (much slower)
+        required: false
+        default: false
+        type: boolean
+  push:
+    branches: [ci/macos-build]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-build-${{ inputs.ref || github.ref }}-${{ inputs.platform || 'ios' }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 180
+    env:
+      PLATFORM: ${{ inputs.platform || 'ios' }}
+      AETHER: ${{ inputs.aether && '1' || '0' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+
+      - name: Toolchain
+        run: |
+          ls -d /Applications/Xcode*.app
+          sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort -V | tail -1)"
+          xcodebuild -version
+          swift --version
+          git rev-parse HEAD
+
+      - name: Cache native builds
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/Library/Caches/tvbox-ffmpeg
+            ~/Library/Caches/tvbox-libass
+            ~/Library/Caches/tvbox-sherpa-onnx
+            ~/Library/Caches/tvbox-mpv
+            ~/Library/Caches/tvbox-aether
+            ~/Library/Caches/tvbox-node
+            ~/Library/Caches/tvbox-nodejs-mobile
+            ~/.m2/repository
+          key: native-${{ runner.os }}-${{ hashFiles('Scripts/build-apple-*.sh', 'Vendor/MPV/patches/**', 'Runtime/JavaHost/pom.xml') }}
+          restore-keys: native-${{ runner.os }}-
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Java host
+        run: Scripts/build-java-host.sh
+
+      - name: Mac hosts
+        if: env.PLATFORM == 'macos'
+        run: |
+          brew install uv
+          Scripts/build-script-host.sh
+          Scripts/build-python-host.sh
+
+      - name: Native libraries
+        run: |
+          Scripts/build-apple-ffmpeg.sh
+          Scripts/build-apple-libass.sh
+          Scripts/build-apple-sherpa-onnx.sh
+          case "$PLATFORM" in
+            ios) MPV_SLICES=ios Scripts/build-apple-mpv.sh ;;
+            tvos) MPV_SLICES=tvos Scripts/build-apple-mpv.sh ;;
+            *) Scripts/build-apple-mpv.sh ;;
+          esac
+          Scripts/build-apple-aether.sh
+
+      - name: Generate project
+        run: xcodegen generate
+
+      - name: Compile (unsigned)
+        run: |
+          case "$PLATFORM" in
+            ios) scheme=TVBox-iOS; destination='generic/platform=iOS' ;;
+            tvos) scheme=TVBox-tvOS; destination='generic/platform=tvOS' ;;
+            *) scheme=TVBox-macOS; destination='platform=macOS' ;;
+          esac
+          set -o pipefail
+          xcodebuild -project TVBox.xcodeproj -scheme "$scheme" \
+            -destination "$destination" -derivedDataPath build/CI \
+            CODE_SIGNING_ALLOWED=NO AETHER="$AETHER" build 2>&1 | tee build-ci.log | tail -50
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ env.PLATFORM }}
+          path: build-ci.log
+          if-no-files-found: ignore
