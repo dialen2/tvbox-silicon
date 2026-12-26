@@ -103,13 +103,19 @@ struct MangaSourcesView: View {
                     .glassRow()
                 } }
             }
-            if !store.repositories.isEmpty {
-                SettingsGroup(title: L10n.text("Install From")) {
-                    ForEach(store.repositories, id: \.self) { url in
-                        let failure = failures.failure(.comicSourceList, url.absoluteString)
-                        TVSettingsLink(title: MangaSources.title(of: url), value: failure?.reason, warning: failure != nil) { MangaRepositoryView(url: url) }
-                    }
+            SettingsGroup(title: L10n.text("Install From")) {
+                ForEach(store.repositories, id: \.self) { url in
+                    let failure = failures.failure(.comicSourceList, url.absoluteString)
+                    TVSettingsLink(title: MangaSources.title(of: url), value: failure?.reason, warning: failure != nil) { MangaRepositoryView(url: url) }
                 }
+                // A source list's address, pasted: the way a list is added everywhere else, and the only way
+                // to reach the first one from here.
+                TextField(L10n.text("Add Source List"), text: $repository)
+                    .textContentType(.URL).keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    .onSubmit(addRepository)
+                    .padding(.horizontal, 12)
+                TVSettingsAction(title: L10n.text("Add"), busy: working, action: addRepository)
+                    .disabled(repository.trimmingCharacters(in: .whitespaces).isEmpty || working)
             }
             SettingsGroup(title: L10n.text("Add by Address"), footer: message) {
                 // A plain field: an alert or sheet on a pushed page hangs tvOS 27 (#272).
@@ -252,7 +258,7 @@ struct MangaSourcesView: View {
 
             if filter.isEmpty { MangaPageRowsGroup() }
 
-            if !shownRepositories.isEmpty {
+            if filter.isEmpty || !shownRepositories.isEmpty {
                 Section {
                     ForEach(shownRepositories, id: \.self) { url in
                         RouteLink { MangaRepositoryView(url: url) } label: {
@@ -273,6 +279,19 @@ struct MangaSourcesView: View {
                         for url in urls { store.removeRepository(url) }
                     }
                     #endif
+                    if filter.isEmpty {
+                        // A source list's address, pasted: `addRepository` and its field state were here with
+                        // nothing bound to them, so a list could only arrive through Subscriptions and the
+                        // first one could not be added from the page that installs from it.
+                        TextField(L10n.text("Add Source List"), text: $repository)
+                            .textContentType(.URL)
+                            #if os(iOS)
+                            .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                            #endif
+                            .onSubmit(addRepository)
+                        SettingsActionRow(symbol: "plus.circle", title: L10n.text("Add"), busy: working, action: addRepository)
+                            .disabled(repository.trimmingCharacters(in: .whitespaces).isEmpty || working)
+                    }
                 } header: { Text(L10n.text("Install From")) } footer: {
                     Text(L10n.text("Comic sources are Venera scripts (.js), TVBox Python spiders (.py), Tachiyomi/Mihon extensions (.jar) or one comic file (.zip, .cbz, .rar, .cbr, .7z, .cb7, .epub). A script reads a website; the website's content is its own."))
                 }
