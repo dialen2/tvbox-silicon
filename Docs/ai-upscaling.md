@@ -26,11 +26,12 @@ Neither model ships in the app. Each one is downloaded from the CDN the first ti
 
 `https://download.getmegaportal.com/yingxia/models/v1/` is in the R2 bucket `megaportal-downloads`, under `yingxia/models/v1/`.
 
-- `models.json` lists each model: `{id, kind: "anime4k"|"coreml", files: [{path, name, size, sha256}]}`. It is cached for 10 minutes.
+- `models.json` lists each model: `{id, kind: "anime4k"|"coreml"|"onnx", files: [{path, name, size, sha256}]}`. It is cached for 10 minutes.
 - Model files are immutable and cached for 1 year. To change a model, add a new file name; never overwrite one.
 - `anime4k/<name>.a4k` is one file per Anime4K model.
 - `waifu2x/<id>/…` holds a Core ML package's files (`Manifest.json`, `Data/com.apple.CoreML/model.mlmodel`, `…/weights/weight.bin`).
-- Each folder has a `LICENSE` file.
+- `manga/manga-colorizer-int8.onnx` is AI Coloring's network, copied unchanged from [lookx2/manga-colorization](https://huggingface.co/lookx2/manga-colorization) (revision `9b421e3e`), as Hugging Face is blocked in mainland China. Its author states no license.
+- Each other folder has a `LICENSE` file.
 
 Cloudflare refuses Python's default user agent (403). Check with `curl`.
 
@@ -68,3 +69,26 @@ The scripts are in `Scripts/ai-upscaling/`. They need a Python 3.12 venv with `c
 
 - In the Simulator, Waifu2x returns a black picture. The reader's `looksAlike` check rejects any result whose average colour is far from the page's, so the page stays as it was. Video upscaling with AI is off in the Simulator.
 - Changing Upscale Pages shows pages again with the new choice. Decoded pages are kept separately for each choice.
+
+## Model management and the audio model
+
+Settings › Local Cache › Models (`App/ModelManagementView.swift`) lists every model — Waifu2x, Anime4K, AI
+Coloring and the audio model below — with its state, a Download button and a Delete button. None ships in
+the app; that was already true of the picture models, and the page makes it visible and manageable instead
+of only offering "delete all" under Storage Cleanup.
+
+Each download tries the listener's chosen source first and the other on failure: the author's CDN (OSS,
+above) or the maker's direct link. A catalog file carries its direct link as `url` when one serves the
+identical bytes; size and SHA-256 are checked the same either way, so a blocked host is a detour, not a
+dead end.
+
+The audio model is [audioreconstruction](https://github.com/rohan-prasen/audioreconstruction) (MIT), a GAN
+that estimates the detail MP3 compression threw away: float32 `audio` in, `audio_out` out, `[1, 2, 131072]`
+at 44.1 kHz stereo, about 112 MB. It is downloaded only on request from Models, from the maker's GitHub
+release (`audioreconstructor-v2.0.2`, verified against that release's `manifest.json`) or from
+`audio/` on the CDN once the same files are published there. Enhancement is offline
+(`Sources/TVCore/AudioEnhancement.swift`): a segment is about 3 seconds and the CPU inference cannot run in
+a real-time playback tap, so a downloaded or kept MP3 under 192 kbps is enhanced in the background while it
+plays as it is, and the enhanced copy plays next time. At 256/320 kbps the upstream benchmark measures the
+reconstruction as further from the lossless track than the MP3 itself, so those songs are left alone.
+Streams and HLS are not enhanced.

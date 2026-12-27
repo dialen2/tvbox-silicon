@@ -12,5 +12,10 @@ YXImageModel *_Nullable YXImageModelOpen(const char *_Nonnull path, int threads,
 int YXImageModelRun(YXImageModel *_Nonnull model, const char *_Nonnull inputName, const float *_Nonnull input, int64_t inputChannels,
                     const char *_Nonnull outputName, float *_Nonnull output, int64_t outputChannels, int64_t height, int64_t width,
                     char *_Nonnull error, size_t errorSize);
+/// One segment of stereo audio: float tensors 1 x 2 x frames in and out (the audio reconstruction model,
+/// Sources/TVCore/AudioEnhancement.swift). 0 when `output` was filled.
+int YXAudioModelRun(YXImageModel *_Nonnull model, const char *_Nonnull inputName, const float *_Nonnull input,
+                    const char *_Nonnull outputName, float *_Nonnull output, int64_t frames,
+                    char *_Nonnull error, size_t errorSize);
 void YXImageModelClose(YXImageModel *_Nullable model);
 #endif

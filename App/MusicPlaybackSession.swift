@@ -1245,7 +1245,19 @@ typealias MusicTrack = TVCore.MusicTrack
         self.selection = selection
         duration = selection.probe.duration ?? track?.duration
         let stream = selection.stream
-        setItem(url: stream.url, local: local, headers: stream.headers, precise: selection.probe.format.codec.needsPreciseTiming,
+        // A low-bitrate MP3 kept on this device plays its enhanced copy when one is made; until then it
+        // plays as it is while the copy is made in the background for next time (AudioEnhancement).
+        // Streams are untouched: there is no whole file to work on.
+        var playURL = stream.url
+        if local == nil, stream.url.isFileURL {
+            if let enhanced = AudioEnhancement.shared.readyCopy(for: stream.url, duration: duration) {
+                playURL = enhanced
+                Diagnostics.shared.record(.info, "music", "play enhanced copy")
+            } else {
+                AudioEnhancement.shared.enhanceInBackground(stream.url, duration: duration)
+            }
+        }
+        setItem(url: playURL, local: local, headers: stream.headers, precise: selection.probe.format.codec.needsPreciseTiming,
                 metadata: track ?? selection.track, at: seconds, run: run, handoff: handoff)
         loadLyrics(for: selection)
         widen(after: selection)
