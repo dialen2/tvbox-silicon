@@ -349,8 +349,9 @@ struct MusicSourcesPage: View {
     var body: some View {
         page
             #if os(iOS)
-            // Play Order is a reorderable list: in edit mode its rows show the grab handle (`MusicOrderSection`).
-            .environment(\.editMode, kind == .order ? .constant(.active) : nil)
+            // Play Order and Radio Sources are reorderable lists: in edit mode their rows show the grab handle
+            // (`MusicOrderSection`, `MusicRadioSourcesSection`).
+            .environment(\.editMode, kind == .order || kind == .radio ? .constant(.active) : nil)
             #endif
     }
 

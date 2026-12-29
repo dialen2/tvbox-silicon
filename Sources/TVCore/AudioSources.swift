@@ -205,6 +205,35 @@ public struct RadioSection: Hashable, Sendable, Identifiable {
         savePlaylists()
     }
 
+    /// Playlists dragged into a new order (#10891, #10892): the order they are kept in, so the Radio page's
+    /// sections follow it too, each playlist's stations under its own heading.
+    public func movePlaylists(fromOffsets offsets: IndexSet, toOffset destination: Int) {
+        let next = Self.moved(playlists, fromOffsets: offsets, toOffset: destination)
+        guard next != playlists else { return }
+        playlists = next
+        savePlaylists()
+    }
+
+    /// Stations added one by one, dragged into a new order (#10891, #10892), kept as they are listed.
+    public func moveOwn(fromOffsets offsets: IndexSet, toOffset destination: Int) {
+        let next = Self.moved(own, fromOffsets: offsets, toOffset: destination)
+        guard next != own else { return }
+        own = next
+        RadioStation.save(own, to: defaults)
+        collect()
+    }
+
+    /// `items` with the ones at `offsets` moved to `destination`, as a list's drag reports it: the destination
+    /// counts places in the list as it was, so the ones moving from before it come off it.
+    static func moved<T>(_ items: [T], fromOffsets offsets: IndexSet, toOffset destination: Int) -> [T] {
+        let moving = offsets.sorted().compactMap { items.indices.contains($0) ? items[$0] : nil }
+        guard !moving.isEmpty else { return items }
+        var rest = items.enumerated().filter { !offsets.contains($0.offset) }.map(\.element)
+        let place = min(max(destination - offsets.filter { $0 < destination }.count, 0), rest.count)
+        rest.insert(contentsOf: moving, at: place)
+        return rest
+    }
+
     /// What someone added on the Radio page turned out to be.
     public enum Added: Equatable, Sendable { case station(RadioStation), playlist(Int) }
 
@@ -275,7 +304,12 @@ public struct RadioSection: Hashable, Sendable, Identifiable {
             }
         }
         take(own) { _ in L10n.text("My Stations") }
-        for playlist in playlists { take(held[playlist.id] ?? []) { $0.group ?? playlist.title } }
+        for playlist in playlists {
+            let stations = held[playlist.id] ?? []
+            // A name someone gave a playlist stands for its one group (#10894); several groups keep theirs.
+            let isOneGroup = !playlist.name.isEmpty && Set(stations.map(\.group)).count == 1
+            take(stations) { isOneGroup ? playlist.title : $0.group ?? playlist.title }
+        }
         return order.map { RadioSection(title: $0, stations: groups[$0] ?? []) }
     }
 

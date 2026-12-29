@@ -90,3 +90,36 @@ private func book(chapters: Int, lines: [String] = ["线路1"]) -> Video {
     #expect(!verdicts.showsVideo(other))
     #expect(defaults.stringArray(forKey: AudioSourceVerdicts.key)?.count == 1)
 }
+
+/// #10891, #10892: radio sources keep the order they are dragged into, playlists and stations alike, across a
+/// restart, and the Radio page's sections follow it.
+@MainActor @Test func radioSourcesKeepTheOrderTheyAreDraggedInto() throws {
+    let suite = "radio-order-" + UUID().uuidString
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let file = FileManager.default.temporaryDirectory.appending(path: suite + ".json")
+    defer { try? FileManager.default.removeItem(at: file) }
+    let radio = RadioStations(defaults: defaults, file: file)
+    func station(_ name: String) -> RadioStation { RadioStation(name: name, stream: URL(string: "https://radio.example/" + name)!) }
+    for name in ["a", "b", "c"] { radio.add(station(name)) }
+    radio.moveOwn(fromOffsets: IndexSet(integer: 2), toOffset: 0)
+    #expect(radio.own.map(\.name) == ["c", "a", "b"])
+    // Dragging the first of three to the end, as the list reports it.
+    radio.moveOwn(fromOffsets: IndexSet(integer: 0), toOffset: 3)
+    #expect(radio.own.map(\.name) == ["a", "b", "c"])
+    radio.moveOwn(fromOffsets: IndexSet(integer: 1), toOffset: 1)
+    #expect(radio.own.map(\.name) == ["a", "b", "c"])
+
+    for name in ["one", "two", "three"] {
+        radio.keep([station(name + "-fm")], from: URL(string: "https://radio.example/" + name + ".m3u")!, name: name)
+    }
+    radio.movePlaylists(fromOffsets: IndexSet(integer: 0), toOffset: 3)
+    #expect(radio.playlists.map(\.title) == ["two", "three", "one"])
+
+    let reopened = RadioStations(defaults: defaults, file: file)
+    #expect(reopened.own.map(\.name) == ["a", "b", "c"])
+    #expect(reopened.playlists.map(\.title) == ["two", "three", "one"])
+    // The Radio page lists My Stations first, then each playlist's stations in the playlists' order.
+    #expect(reopened.sections().map(\.title) == ["My Stations", "two", "three", "one"])
+    #expect(reopened.all.map(\.name) == ["a", "b", "c", "two-fm", "three-fm", "one-fm"])
+}

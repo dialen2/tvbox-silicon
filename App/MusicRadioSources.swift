@@ -48,10 +48,18 @@ struct MusicRadioSourcesSection: View {
             }
         }
         if !library.playlists.isEmpty {
-            SettingsGroup(title: L10n.text("Radio Playlists")) { ForEach(library.playlists) { row($0) } }
+            SettingsGroup(title: L10n.text("Radio Playlists"),
+                          footer: library.playlists.count > 1 ? L10n.text("Drag to reorder. The Radio page lists them in this order.") : nil) {
+                ForEach(library.playlists) { row($0) }
+                    .onMove { library.movePlaylists(fromOffsets: $0, toOffset: $1) }
+            }
         }
         if !library.own.isEmpty {
-            SettingsGroup(title: L10n.text("My Stations")) { ForEach(library.own) { row($0) } }
+            SettingsGroup(title: L10n.text("My Stations"),
+                          footer: library.own.count > 1 ? L10n.text("Drag to reorder. The Radio page lists them in this order.") : nil) {
+                ForEach(library.own) { row($0) }
+                    .onMove { library.moveOwn(fromOffsets: $0, toOffset: $1) }
+            }
         }
         // The same row before and after the first station: the sheet hangs on it, and a sheet whose row went away with
         // what it added could not be opened a second time.
