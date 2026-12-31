@@ -1121,9 +1121,8 @@ struct FavoritesView: View {
         return Favorites.arranged(items, sort: sort, pins: store.favorites.pins, watched: sort == .watched ? lastWatched : [:])
     }
     /// Favorites whose source is off or gone (#10240, #10031), found by the page's search like the shelf:
-    /// shown under Source Unavailable instead of vanishing with their source. In a folder, that folder's
-    /// own are shown, so a folder never looks empty just because a source is off (#11173). Not in a
-    /// playlist, not while selecting, and only with everything or their own kind's chip.
+    /// shown under Source Unavailable instead of vanishing with their source. In a folder only that
+    /// folder's own (#11173). Not in a playlist, not while selecting, and only with everything or their own kind's chip.
     private var unavailable: [FavoriteItem] {
         guard !selecting, playlist == nil, !mangaOnly, !novelsOnly,
               filter == nil || filter == .video || filter == .episode else { return [] }
