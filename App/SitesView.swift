@@ -15,6 +15,9 @@ struct SitesView: View {
     /// One group's sources alone (a subscription opened from the library), by its id; nil for every group.
     var only: String? = nil
     @FocusState private var focusedSite: String?
+    #if os(tvOS)
+    @FocusState private var firstActionFocused: Bool
+    #endif
     @State private var query = ""
     /// Groups the viewer folded. Every group starts open, subscriptions and hidden sources included,
     /// so nothing on the page needs finding, and stays as the viewer left it: a fold is saved and comes
@@ -146,7 +149,7 @@ struct SitesView: View {
     var body: some View {
         Group {
             if let config = store.subscription {
-                let all = store.sourceGroups(includeHidden: false)
+                let all = store.listedSourceGroups()
                 let hiddenGroup = all.first { $0.kind == .hidden }
                 let hiddenCount = hiddenGroup?.sites.count ?? 0
                 let limit: Set<String>? = pick == nil ? nil : Set(pickable.map(\.key)).union(hiddenWhenOpened ?? [])
@@ -158,9 +161,10 @@ struct SitesView: View {
                 #if !os(tvOS)
                 // The available kinds come from every eligible source, not the current group or search.
                 // A search without matches must not hide the filter that the viewer can clear.
-                let kinds = pick == nil ? [] : RecommendationSourceKind.available(in: eligible)
+                let kindOf = { store.sourceKindOverrides.kind(of: $0, origin: config.origin) }
+                let kinds = pick == nil ? [] : RecommendationSourceKind.available(in: eligible, kindOf: kindOf)
                 let activeKind = kindFilter.flatMap { kinds.contains($0) ? $0 : nil }
-                let groups = RecommendationSourceKind.filter(found, by: activeKind)
+                let groups = RecommendationSourceKind.filter(found, by: activeKind, kindOf: kindOf)
                 #else
                 let groups = found
                 #endif
@@ -176,6 +180,7 @@ struct SitesView: View {
                             Button { openSubscription(entry) } label: { TVSettingsRowLabel(title: L10n.text("Subscription Settings"), chevron: true) }
                                 .glassRow()
                                 .tvFocusSection()
+                                .focused($firstActionFocused)
                                 .accessibilityIdentifier("sources.subscription.settings")
                         }
                         // In the page, not an alert: over a pushed page an alert never settles on Apple TV (#272).
@@ -192,6 +197,7 @@ struct SitesView: View {
                         if only == nil, pick == nil, query.isEmpty && sites.count > 1 {
                             VStack(alignment: .leading, spacing: Layout.cardSpacing) {
                                 SourceOrderCard(sites: sites) { arranging = true }
+                                    .focused($firstActionFocused)
                                 HideSourcesCard(hidden: hiddenCount) { choosingHidden = true }
                                 Button { choosingSearched = true } label: {
                                     TVSettingsRowLabel(title: L10n.text("Sources to Search"), value: store.searchSources.isLimited ? L10n.text("Limited") : nil, chevron: true)
@@ -209,7 +215,11 @@ struct SitesView: View {
                         // chips live in the pinned top bar (#2364), not here: inside this stack they scrolled
                         // away with the site list, so a long group left no way back to the other subscriptions.
                         // A search finds sources by name; the first row looks for the videos instead (#974).
-                        if pick == nil, !query.isEmpty { SearchVideosRow(query: query) }
+                        if pick == nil, !query.isEmpty {
+                            // On one subscription's page, its own sources first (#10843).
+                            if let only, let scope = store.searchScope(ofGroup: only) { SearchVideosRow(query: query, scope: scope) }
+                            SearchVideosRow(query: query)
+                        }
                         #endif
                         // A group of the viewer's own with nothing in it yet: it stays until deleted, so say how to fill it.
                         if pick == nil, query.isEmpty, let folder = openFolder, visibleGroups.isEmpty {
@@ -224,10 +234,12 @@ struct SitesView: View {
                                          message: query.isEmpty ? nil : L10n.text("Try another keyword."))
                         }
                         #endif
+                        // Counted once for every group: asking per card scanned every source for every card (#11515).
+                        let all = AllSites(sites)
                         ForEach(visibleGroups) { group in
                             groupHeader(group)
                             if !folded.contains(group.id) {
-                                groupSites(group, config: config, sites: sites, groups: groups)
+                                groupSites(group, config: config, all: all, groups: groups)
                                     // Unfolds from under its header; folding only fades, as the groups below slide up.
                                     .transition(.asymmetric(insertion: .opacity.combined(with: .offset(y: -16)), removal: .opacity))
                             }
@@ -257,6 +269,9 @@ struct SitesView: View {
                 // drew nothing: the lazy stack stayed pages tall and the scroll view still far down it, below its
                 // few sources. Removing the subscription being shown did the same, falling back to the first group.
                 .onChange(of: current(groups)) { proxy.scrollTo(Self.pageTop, anchor: .top) }
+                #if os(macOS)
+                .macCrossfade(pick == nil ? current(groups) : "")
+                #endif
                 .onChange(of: activeKind) { proxy.scrollTo(Self.pageTop, anchor: .top) }
                 .onChange(of: kinds) { _, new in
                     // A removed or disabled source can take the last member of a kind away.
@@ -305,7 +320,7 @@ struct SitesView: View {
                 #endif
                 }
                 .sheet(isPresented: $arranging) { SourceOrderEditor(sites: sites, automatic: store.automaticSites(config)) }
-                .navigationDestination(item: $openedSubscription) { $0.build() }
+                .navigationDestination(item: $openedSubscription) { $0.build().environment(\.swapRoute, nil) }
                 .sheet(isPresented: $choosingHidden) { HiddenSourcesEditor() }
                 #if !os(tvOS)
                 // Removing it closes the page through `noteSubscriptionChange`.
@@ -377,7 +392,10 @@ struct SitesView: View {
             }
         }
         .screenBackdrop()
-        .catalogSearchable(text: $query, prompt: L10n.text("Find a source"))
+        .browseSearchable(text: $query, prompt: L10n.text("Find a source"))
+        #if os(tvOS)
+        .defaultFocus($firstActionFocused, true, priority: .userInitiated)
+        #endif
         .modifier(SitesTitle(picking: pick != nil, pickTitle: pickTitle, title: onlyTitle))
         #if DEBUG
         // `-qaSection sites -qaQuery <text>` shows the Sources page's search.
@@ -692,10 +710,10 @@ struct SitesView: View {
 
     /// A group's sources under a summary of how they answer: one grouped list on a phone, a grid of cards on an iPad or
     /// a Mac, where the summary is one wide row above the grid (Apple TV has neither).
-    private func groupSites(_ group: SourceGroup, config: Subscription, sites: [Site], groups: [SourceGroup]) -> some View {
+    private func groupSites(_ group: SourceGroup, config: Subscription, all: AllSites, groups: [SourceGroup]) -> some View {
         VStack(alignment: .leading, spacing: Layout.cardSpacing) {
             #if os(tvOS)
-            siteGrid(group, group.sites, config: config, sites: sites)
+            siteGrid(group, group.sites, config: config, all: all)
             #else
             let filtering = pick == nil && query.isEmpty
             if filtering {
@@ -716,14 +734,14 @@ struct SitesView: View {
                     // Two fixed columns rather than `Layout.cardColumns`: its 280-point minimum leaves a phone one
                     // column, which is the list this choice is for (#5792).
                     LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
-                        ForEach(shown) { site in siteButton(site, group: group, config: config, sites: sites, compact: true) }
+                        ForEach(shown) { site in siteButton(site, group: group, config: config, all: all, compact: true) }
                     }
                 } else {
-                    SiteList(sites: shown) { site in siteButton(site, group: group, config: config, sites: sites, inList: true) }
+                    SiteList(sites: shown) { site in siteButton(site, group: group, config: config, all: all, inList: true) }
                 }
                 #endif
             } else {
-                siteGrid(group, shown, config: config, sites: sites)
+                siteGrid(group, shown, config: config, all: all)
             }
             #endif
         }
@@ -742,17 +760,39 @@ struct SitesView: View {
     private let listed = false
     #endif
 
-    private func siteGrid(_ group: SourceGroup, _ shown: [Site], config: Subscription, sites: [Site]) -> some View {
+    private func siteGrid(_ group: SourceGroup, _ shown: [Site], config: Subscription, all: AllSites) -> some View {
         LazyVGrid(columns: Layout.cardColumns, spacing: Layout.cardSpacing) {
-            ForEach(shown) { site in siteButton(site, group: group, config: config, sites: sites) }
+            ForEach(shown) { site in siteButton(site, group: group, config: config, all: all) }
         }
+    }
+
+    /// Every source of the page in order, with the names more than one of them carries.
+    private struct AllSites {
+        let sites: [Site]
+        let duplicatedNames: Set<String>
+        init(_ sites: [Site]) {
+            var seen: Set<String> = [], duplicated: Set<String> = []
+            for site in sites where !seen.insert(site.name).inserted { duplicated.insert(site.name) }
+            self.sites = sites
+            duplicatedNames = duplicated
+        }
+    }
+
+    /// Names the subscription on a card when two or more sources in the list share the same name (#11475).
+    private func duplicateSubscriptionLabel(for site: Site, in group: SourceGroup, duplicatedNames: Set<String>) -> String? {
+        if case .subscription = group.kind { return nil }
+        guard duplicatedNames.contains(site.name),
+              let entry = store.subscriptionEntry(of: site, in: group) else { return nil }
+        let trimmed = entry.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? (URL(string: entry.address)?.host ?? entry.address) : trimmed
     }
 
     /// A source's button: picks it when picking, otherwise opens it, with its menu.
     @ViewBuilder
-    private func siteButton(_ site: Site, group: SourceGroup, config: Subscription, sites: [Site], inList: Bool = false, compact: Bool = false) -> some View {
+    private func siteButton(_ site: Site, group: SourceGroup, config: Subscription, all: AllSites, inList: Bool = false, compact: Bool = false) -> some View {
+        let subLabel = duplicateSubscriptionLabel(for: site, in: group, duplicatedNames: all.duplicatedNames)
         if let pick {
-            Button { pick(site); dismiss() } label: { SiteCard(site: site, namesEngine: group.kind != .builtIn, chosen: site.key == picked, inList: inList, compact: compact) }.tileButton()
+            Button { pick(site); dismiss() } label: { SiteCard(site: site, namesEngine: group.kind != .builtIn, chosen: site.key == picked, inList: inList, compact: compact, subscriptionLabel: subLabel) }.tileButton()
                 .accessibilityAddTraits(site.key == picked ? .isSelected : [])
                 .focused($focusedSite, equals: site.key)
                 .id(site.key)
@@ -761,27 +801,28 @@ struct SitesView: View {
             let selected = chosen.contains(site.key)
             Button {
                 if selected { chosenSourcesOrNil?.remove(site.key) } else { chosenSourcesOrNil?.insert(site.key) }
-            } label: { SiteCard(site: site, dimmed: group.kind == .hidden, inList: inList, compact: compact, selection: selected) }
+            } label: { SiteCard(site: site, dimmed: group.kind == .hidden, inList: inList, compact: compact, selection: selected, subscriptionLabel: subLabel) }
                 .tileButton()
                 .accessibilityAddTraits(selected ? [.isSelected] : [])
                 .accessibilityIdentifier("source.select." + site.key)
         } else {
-            RouteLink { SiteView(site: site, origin: config.origin, jarURL: config.spiderURL) } label: { SiteCard(site: site, dimmed: group.kind == .hidden, inList: inList, compact: compact) }.tileButton()
+            RouteLink { SiteView(site: site, origin: config.origin, jarURL: config.spiderURL) } label: { SiteCard(site: site, dimmed: group.kind == .hidden, inList: inList, compact: compact, subscriptionLabel: subLabel) }.tileButton()
                 .contextMenu {
                     PinSourceButton(site: site, origin: config.origin)
                     // One set of moves per menu, for the order this group shows: the Pinned group is in pin order,
                     // the others in the viewer's own order. Both sets in one menu read as "Move to Top" twice.
                     if group.kind == .pinned { MovePinnedSourceButton(site: site, origin: config.origin) }
                     WatchNowRowButton(site: site, origin: config.origin)
+                    DiscoverSourceRowButton(site: site, origin: config.origin)
                     HideSourceButton(site: site, origin: config.origin) { offerRemoval() }
-                    HideHistorySourceButton(site: site, origin: config.origin)
+                    SourceHistoryMenu(site: site, origin: config.origin)
                     #if !os(tvOS)
                     SourceAliasButton(site: site) { naming = $0 }
                     #endif
                     SourceMediaKindMenu(site: site, origin: config.origin)
                     SourceFolderMenu(site: site, newFolder: newFolder)
                     if site.isTelegram { TelegramPromosButton(site: site) }
-                    if store.sourceOrder.enabled, group.kind != .pinned { MoveSourceButtons(site: site, sites: sites) }
+                    if store.sourceOrder.enabled, group.kind != .pinned { MoveSourceButtons(site: site, sites: all.sites) }
                     // The drag-and-drop order editor exists, but only under Edit (and a card on tvOS),
                     // so a viewer long-pressing a source only ever saw left/right (#3148).
                     Button { arranging = true } label: {
@@ -1259,6 +1300,7 @@ struct ReorderAutoscroll: UIViewRepresentable {
 /// Search, which looks through every source for the video (#974).
 private struct SearchVideosRow: View {
     let query: String
+    var scope: SubscriptionSearchScope? = nil
     @Environment(Store.self) private var store
     @Environment(\.dismissSearch) private var dismissSearch
     var body: some View {
@@ -1268,13 +1310,13 @@ private struct SearchVideosRow: View {
             // Cancel (#2792).
             let words = query
             dismissSearch()
-            store.searchVideos(words)
+            store.searchVideos(words, within: scope)
         } label: {
             HStack(spacing: 14) {
                 IconTile(symbol: "magnifyingglass", tint: Brand.accent, size: 40)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(L10n.text("Search for \u{201C}%@\u{201D}", query)).font(.headline).foregroundStyle(.primary).lineLimit(1)
-                    Text(L10n.text("Videos from every source")).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                    Text(L10n.text(scope == nil ? "Videos from every source" : "Videos from this subscription only")).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer(minLength: 8)
                 Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
@@ -1284,7 +1326,7 @@ private struct SearchVideosRow: View {
         }
         .buttonStyle(.plain)
         .contentPanel(cornerRadius: 22)
-        .accessibilityIdentifier("sources.searchVideos")
+        .accessibilityIdentifier(scope == nil ? "sources.searchVideos" : "sources.searchVideos.subscription")
     }
 }
 
@@ -1301,7 +1343,7 @@ struct SourceSearchMatches: View {
     #endif
 
     var body: some View {
-        let groups = store.sourceGroups(includeHidden: false).filtered(by: query, groupText: store.subscriptionNotes)
+        let groups = store.listedSourceGroups().filtered(by: query, groupText: store.subscriptionNotes)
         VStack(alignment: .leading, spacing: Layout.cardSpacing) {
             SearchVideosRow(query: query)
             if groups.isEmpty {
@@ -1353,8 +1395,9 @@ struct SourceSearchMatches: View {
             PinSourceButton(site: site, origin: config.origin)
             MovePinnedSourceButton(site: site, origin: config.origin)
             WatchNowRowButton(site: site, origin: config.origin)
+            DiscoverSourceRowButton(site: site, origin: config.origin)
             HideSourceButton(site: site, origin: config.origin)
-            HideHistorySourceButton(site: site, origin: config.origin)
+            SourceHistoryMenu(site: site, origin: config.origin)
             SourceAliasButton(site: site) { naming = $0 }
             SourceMediaKindMenu(site: site, origin: config.origin)
         }
@@ -1377,7 +1420,7 @@ private struct SitesTitle: ViewModifier {
 }
 
 #if !os(tvOS)
-private extension RecommendationSourceKind {
+extension RecommendationSourceKind {
     var title: String {
         switch self {
         case .api: "TVBox API"
@@ -1740,6 +1783,8 @@ struct SiteCard: View {
     /// Whether the card is chosen while the page is selecting (#6827); nil when it isn't. Selecting, a source left out of
     /// search says so, since that is what the page's actions change.
     var selection: Bool? = nil
+    /// The subscription's name when another source in the same list shares this source's name (#11475).
+    var subscriptionLabel: String? = nil
     #if os(tvOS)
     private var focused: Bool { isFocused }
     private let icon: CGFloat = 88, padding: CGFloat = 20, radius: CGFloat = 28
@@ -1755,7 +1800,7 @@ struct SiteCard: View {
         let pinned = marksPinned && (store.subscription.map { store.pinnedSources.contains(site, origin: $0.origin) } ?? false)
         let runs = site.isBuiltIn || site.canBrowse(jarURL: store.subscription?.spiderURL)
         // The viewer's note on it, else the subscription's name for a source they renamed (#7202), before its taglines.
-        let own = [site.note ?? site.ownName].compactMap { $0 }
+        let own = [site.note ?? site.ownName, subscriptionLabel].compactMap { $0 }
         let detail = runs ? (own + label.parts.dropFirst() + [engine].compactMap { $0 }).joined(separator: " · ") : site.compatibility
         HStack(spacing: padding) {
             #if !os(tvOS)
@@ -1778,6 +1823,9 @@ struct SiteCard: View {
                     Text(label.parts[0]).font(.headline).lineLimit(1)
                         .foregroundStyle(focused ? Color.black : runs ? Color.primary : Color.secondary)
                     if runs { SourceHealthDot(status: store.health(of: site)) }
+                    if let origin = store.subscription?.origin, Incognito.shared.coversSource(origin: site.origin(or: origin), sourceKey: site.sourceKey) {
+                        UnsavedHistoryMark(color: focused ? Color.black.opacity(0.6) : Color.secondary)
+                    }
                     if dimmed { Text(L10n.text("Hidden")).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
                     else if selection != nil, let origin = store.subscription?.origin, !store.searchSources.includes(site, origin: origin) {
                         Text(L10n.text("Not Searched")).font(.caption).foregroundStyle(.secondary).lineLimit(1)
@@ -1803,6 +1851,7 @@ struct SiteCard: View {
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
         .opacity(dimmed ? 0.45 : 1)
+        .growsIntoPage(cornerRadius: radius)
     }
 
     /// Which engine runs a source is an implementation detail; only built-in sources say so. A drive or media server
@@ -1814,12 +1863,17 @@ struct SiteCard: View {
 struct TileSurface: View {
     var focused: Bool
     var radius: CGFloat
+    #if os(macOS)
+    @Environment(\.cardFlies) private var flies
+    #endif
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
         #if os(tvOS)
         // Like the system's focused buttons: a quiet tile at rest, a bright plate under focus.
         shape.fill(focused ? Color.white : Color.white.opacity(0.07))
             .overlay { shape.strokeBorder(.white.opacity(focused ? 0 : 0.06), lineWidth: 1) }
+        #elseif os(macOS)
+        if flies { Color.clear } else { Color.clear.contentPanel(cornerRadius: radius) }
         #else
         Color.clear.contentPanel(cornerRadius: radius)
         #endif
@@ -1929,21 +1983,6 @@ struct HideSourceButton: View {
     }
 }
 
-/// Keeps a source's titles out of Playback History and Continue Watching while the source stays in Watch Now, search
-/// and the Sources page (#4497, with #4915, #2538 and #8288).
-struct HideHistorySourceButton: View {
-    @Environment(Store.self) private var store
-    let site: Site
-    let origin: URL
-    var body: some View {
-        let hidden = store.hiddenHistorySources.contains(site, origin: origin)
-        Button { store.hiddenHistorySources.toggle(site, origin: origin) } label: {
-            Label(L10n.text(hidden ? "Show in Playback History" : "Hide from Playback History"),
-                  menuIcon: hidden ? "clock.arrow.circlepath" : "eye.slash")
-        }.accessibilityIdentifier("source.hideHistory." + site.key)
-    }
-}
-
 /// In a Telegram source's menu or bar: fold the channel's promo and scam posts out of its pages.
 /// The heuristic and the per-source choice live in `TelegramPromoFilter`; the next page the source
 /// loads reads filtered.
@@ -1956,46 +1995,6 @@ struct TelegramPromosButton: View {
         Button { on.toggle(); TelegramPromoFilter.setHidesPromos(site, on) } label: {
             Label(L10n.text(on ? "Show Promo Posts" : "Hide Promo Posts"), systemImage: on ? "eye" : "eye.slash")
         }.accessibilityIdentifier("source.promos." + site.key)
-    }
-}
-
-/// Over a hidden source's own page: it says so, and Unhide Source brings it back. Hiding is a single tap in the page's
-/// toolbar or a source's menu, so a mistaken one is undone where it happened rather than on another page (#704).
-struct HiddenSourceBanner: View {
-    @Environment(Store.self) private var store
-    @Environment(\.horizontalSizeClass) private var sizeClass
-    let site: Site
-    let origin: URL
-    var body: some View {
-        let text = VStack(alignment: .leading, spacing: 4) {
-            Text(L10n.text("This Source Is Hidden")).font(.headline)
-            Text(L10n.text("It stays out of Watch Now and search. Hidden sources are listed at the end of the Sources page."))
-                .font(.subheadline).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-        }
-        let button = Button { withAnimation(.smooth) { store.hiddenSources.toggle(site, origin: origin) } } label: { Text(L10n.text("Unhide Source")) }
-            .controlButton(prominent: true)
-            .accessibilityIdentifier("source.unhide." + site.key)
-        Group {
-            if sizeClass == .compact {
-                // An iPhone's width: the button under the words, which beside it wrapped to five short lines.
-                VStack(alignment: .trailing, spacing: 12) {
-                    HStack(alignment: .top, spacing: 14) {
-                        IconTile(symbol: "eye.slash", tint: Brand.teal, size: 44)
-                        text.frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    button
-                }
-            } else {
-                HStack(spacing: 16) {
-                    IconTile(symbol: "eye.slash", tint: Brand.teal, size: 44)
-                    text
-                    Spacer(minLength: 12)
-                    button
-                }
-            }
-        }
-        .padding(16)
-        .contentPanel()
     }
 }
 
@@ -2034,6 +2033,11 @@ struct SourceOrderCard: View {
         VStack(alignment: .leading, spacing: 8) {
             TVSettingsToggle(title: L10n.text("Custom Search Order"), detail: detail, isOn: enabled)
                 .accessibilityIdentifier("sources.order.toggle")
+            if !store.sourceOrder.enabled {
+                TVSettingsToggle(title: L10n.text("Recently Watched First"), detail: L10n.text("In each group, the sources you watched last come first, going by Playback History."),
+                                 isOn: Binding { store.sourceOrder.recentFirst } set: { store.sourceOrder.recentFirst = $0 })
+                    .accessibilityIdentifier("sources.order.recent")
+            }
             if store.sourceOrder.enabled {
                 Button(action: arrange) {
                     TVSettingsRowLabel(title: L10n.text("Arrange Sources"), chevron: true) { SourceOrderPreview(sites: sites) }
@@ -2052,6 +2056,7 @@ struct SourceOrderCard: View {
                 }
                 Spacer(minLength: 8)
                 Toggle(L10n.text("Custom Search Order"), isOn: enabled).labelsHidden().toggleStyle(.switch).settingsSwitch()
+                    .settingsSwitch()
                     .accessibilityIdentifier("sources.order.toggle")
             }
             if store.sourceOrder.enabled {
@@ -2251,18 +2256,31 @@ struct SourceOrderEditor: View {
                             }
                         }
                     }
+                    .settingsSwitch()
                     .accessibilityIdentifier("sources.order.toggle")
                     #if os(iOS)
-                    .listRowBackground(Surface())
+                    .listRowBackground(Surface.color)
                     // The first row is always there to find the list from (#3033).
                     .background { ReorderAutoscroll() }
                     #endif
                     if store.sourceOrder.enabled {
                         Button(L10n.text("Sort by Response Time"), action: sortByResponseTime)
                             #if os(iOS)
-                            .listRowBackground(Surface())
+                            .listRowBackground(Surface.color)
                             #endif
                             .accessibilityIdentifier("sources.order.speed")
+                    } else {
+                        Toggle(isOn: Binding { store.sourceOrder.recentFirst } set: { store.sourceOrder.recentFirst = $0 }) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(L10n.text("Recently Watched First"))
+                                Text(L10n.text("In each group, the sources you watched last come first, going by Playback History.")).font(.footnote).foregroundStyle(.secondary)
+                            }
+                        }
+                        .settingsSwitch()
+                        .accessibilityIdentifier("sources.order.recent")
+                        #if os(iOS)
+                        .listRowBackground(Surface.color)
+                        #endif
                     }
                 }
                 if store.sourceOrder.enabled {
@@ -2270,7 +2288,7 @@ struct SourceOrderEditor: View {
                         ForEach(Array(sites.enumerated()), id: \.element.id) { index, site in
                             SourceOrderRow(site: site, rank: index + 1)
                                 #if os(iOS)
-                                .listRowBackground(Surface())
+                                .listRowBackground(Surface.color)
                                 #endif
                                 .accessibilityIdentifier("sources.order.row." + site.key)
                                 // One-tap moves, as tvOS has in its dialog: dragging a long list one row at a
@@ -2691,6 +2709,10 @@ struct SiteView: View {
     var preview: (videos: [Video], categories: [TVCore.Category], hasRecommendations: Bool)? = nil
     /// The category to open on (a Watch Now category row's heading) instead of the source's home.
     var category: TVCore.Category? = nil
+    #if !os(tvOS)
+    /// Only the source opened from its subscription's card gets that subscription's settings.
+    var subscriptionEntry: SubscriptionEntry? = nil
+    #endif
     @State private var switched: Site?
     @State private var choosingSource = false
 
@@ -2702,16 +2724,17 @@ struct SiteView: View {
             if let switched, let config = store.subscription {
                 SiteContentView(site: switched, origin: config.origin, jarURL: config.spiderURL, switchAction: { choosingSource = true }).id(switched.id)
             } else {
-                original(switchAction: opensSwitcher ? { choosingSource = true } : nil)
+                original(switchAction: opensSwitcher ? { choosingSource = true } : nil, fromSubscriptionCard: subscriptionEntry != nil)
             }
         }
+        .subscriptionSettings((switched ?? site).key == site.key ? subscriptionEntry : nil)
         .sheet(isPresented: $choosingSource) { picker }
         #endif
     }
 
-    private func original(switchAction: (() -> Void)?) -> some View {
+    private func original(switchAction: (() -> Void)?, fromSubscriptionCard: Bool = false) -> some View {
         SiteContentView(site: site, origin: origin, jarURL: jarURL, initialQuery: initialQuery, folder: folder,
-                        preview: preview, category: category, switchAction: switchAction)
+                        preview: preview, category: category, switchAction: switchAction, fromSubscriptionCard: fromSubscriptionCard)
     }
 
     #if !os(tvOS)
@@ -2743,6 +2766,7 @@ struct SiteView: View {
 private struct SiteVideoListRow: View {
     let video: Video
     let shape: Double
+    @StoredSetting(CoverShapePreference.key) private var coverShapeChoice = CoverShapePreference.automatic
 
     private var meta: String {
         [video.displayRemarks, video.year ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
@@ -2752,7 +2776,10 @@ private struct SiteVideoListRow: View {
         let thumbWidth: CGFloat = shape > 1 ? 112 : 68
         HStack(alignment: .top, spacing: 12) {
             Color.clear.aspectRatio(shape, contentMode: .fit)
-                .overlay { PosterImage(url: video.poster, headers: video.posterHeaders, symbol: "film", shape: shape) }
+                .overlay {
+                    PosterImage(url: video.poster, headers: video.posterHeaders, symbol: "film",
+                                shape: coverShapeChoice.letterboxShape(for: shape).map { CGFloat($0) })
+                }
                 .frame(width: thumbWidth)
                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             VStack(alignment: .leading, spacing: 4) {
@@ -2795,6 +2822,7 @@ private struct SiteContentView: View {
     /// The category to open on (a Watch Now category row's heading) instead of the source's home.
     var category: TVCore.Category? = nil
     var switchAction: (() -> Void)? = nil
+    var fromSubscriptionCard = false
     private var canLoad: Bool { site.canBrowse(jarURL: jarURL) }
     private var isIndex: Bool { (site.raw["indexs"]?.int ?? 0) == 1 }
     @State private var browser = CatalogBrowser()
@@ -2803,9 +2831,12 @@ private struct SiteContentView: View {
     @StoredSetting(CoverShapePreference.key) private var coverShapeChoice = CoverShapePreference.automatic
     #if !os(tvOS)
     /// The source whose name and note are being edited (#7202).
+    @State private var editsLines = false
     @State private var naming: Site?
     /// Whether this page shows videos in a single-column list so full titles fit (#4546).
     @StoredSetting("site.videos.list") private var listLayout = false
+    /// How big the grid's covers are (#1889).
+    @StoredSetting(CatalogPosterSize.key) private var posterSize = CatalogPosterSize.medium
     #endif
     /// The source as the subscription shows it now: renamed on this page, it keeps its key and takes the new name.
     private var shownSite: Site { store.subscription?.sites.first { $0.key == site.key } ?? site }
@@ -2853,6 +2884,10 @@ private struct SiteContentView: View {
     @ViewBuilder private var page: some View {
         if let musicSource {
             MusicSourcePage(source: musicSource)
+                #if !os(tvOS)
+                // A direct opening skips both the subscription's sources page and videoBody.
+                .onAppear { if fromSubscriptionCard { SubscriptionUse.note(site.origin(or: origin)) } }
+                #endif
         } else {
             videoBody
         }
@@ -2882,7 +2917,7 @@ private struct SiteContentView: View {
                         Color.clear.frame(height: 0).id(Self.pageTop)
                         #if os(tvOS)
                         // The remote's keyboard has no return key, so typing only edits the query; as in
-                        // the Search tab, a focusable button below the keyboard runs the search.
+                        // the Search tab, a focusable button below the draft runs the search.
                         let pending = query.trimmingCharacters(in: .whitespacesAndNewlines)
                         if !pending.isEmpty, pending != browser.query {
                             SearchQueryButton(query: pending) { submitSearch() }
@@ -2894,7 +2929,6 @@ private struct SiteContentView: View {
                         }
                         #endif
                         if site.isBilibili && !isBilibiliSpace && !BilibiliAccount.load().signedIn { BilibiliSignInBanner() }
-                        if folder == nil, store.hiddenSources.contains(site, origin: origin) { HiddenSourceBanner(site: site, origin: origin) }
                         // An UP主's space (#256): who they are, Follow, and their uploads by order or their collections.
                         if site.isBilibili, let folder, let mid = BilibiliAPI.creator(category: folder.id) {
                             BilibiliSpaceHeader(mid: mid, name: folder.name, client: client,
@@ -2905,19 +2939,23 @@ private struct SiteContentView: View {
                         #if os(tvOS)
                         // The source's name sits with its categories instead of in a bar pinned over the search field.
                         if folder == nil, !isBilibiliSpace {
-                            Text(site.name).font(.system(size: 30, weight: .semibold)).foregroundStyle(.secondary).lineLimit(1)
+                            HStack(spacing: 24) {
+                                Text(site.name).font(.system(size: 30, weight: .semibold)).foregroundStyle(.secondary).lineLimit(1)
+                                // This page shows no toolbar on Apple TV.
+                                if site.mayListDriveLines { SourceLineRuleButton(site: site, origin: origin) }
+                            }
+                            .focusSection()
                         }
                         #endif
                         #if os(tvOS)
                         if !browser.categories.isEmpty {
-                            // Opening a source put the focus in the search field and opened the keyboard (#3170): the
-                            // chips take the first focus instead, and the search field is one swipe up. tvOS has no
-                            // isPresented form of searchable, so focus is the only lever.
+                            // Prefer the categories when they load (#3170). Search is one swipe up.
                             categoryBar().focused($contentFocused)
                         } else if initialLoading && folder == nil { ChipSkeletonRow() }
                         #endif
                         if browser.query.isEmpty, let current = browser.categories.first(where: { $0.id == browser.category }), !current.filters.isEmpty {
-                            CategoryFilterBar(filters: current.filters, choices: browser.filters) { choices in
+                            CategoryFilterBar(filters: current.filters, choices: browser.filters,
+                                              memoryKey: categoryPinScope + "|" + current.id) { choices in
                                 startRequest { await browser.load(.list(category: current.id, query: "", page: 1, filters: choices), client: client) }
                             }
                         }
@@ -2942,7 +2980,7 @@ private struct SiteContentView: View {
                         if browser.busy {
                             LoadingCard { .source(site, origin: origin, title: L10n.text("Loading source content…")) }
                         }
-                        if initialLoading { PosterSkeletonGrid(landscape: expectsBilibiliTiles).loadingFocus { dismiss() } }
+                        if initialLoading { PosterSkeletonGrid(landscape: expectsBilibiliTiles, size: gridSize).loadingFocus { dismiss() } }
                         if let error = browser.error {
                             let shown = ErrorPresentation.summarize(error, fallback: L10n.text("Try again, or choose another source to keep watching."))
                             // A drive that refused its saved sign-in says so and leads to signing in again (#8208); a
@@ -3003,6 +3041,10 @@ private struct SiteContentView: View {
                     }.pageContainer()
                 }
                 .scrolledDown(past: 120, into: $scrolled)
+                #if os(macOS)
+                // Another category's covers, or the first ones.
+                .macCrossfade(browser.videos.first?.id)
+                #endif
                 #if os(tvOS)
                 // Back from down the poster wall comes back to the top category row first (#9177), so switching
                 // category does not mean leaving the source and waiting for it to load all over again. Only Back
@@ -3059,11 +3101,10 @@ private struct SiteContentView: View {
                     }
                 }
                 #endif
-                .catalogSearchable(text: Binding(get: { query }, set: { value in
+                .browseSearchable(text: Binding(get: { query }, set: { value in
                     query = value
                     if value.isEmpty && !browser.query.isEmpty { startRequest { await home() } }
-                }), prompt: L10n.text("Search videos"), endsWhenIdle: true)
-                .onSearchSubmit { submitSearch() }
+                }), prompt: L10n.text("Search videos"), endsWhenIdle: true, onSubmit: { submitSearch() })
                 #if os(macOS)
                 .searchFieldFocused($searchFocused)
                 #endif
@@ -3091,10 +3132,29 @@ private struct SiteContentView: View {
                                 Label(L10n.text(listLayout ? "Show as Grid" : "Show as List"), menuIcon: listLayout ? "square.grid.2x2" : "list.bullet")
                             }
                             .accessibilityIdentifier("source.layout")
+                            if !listLayout {
+                                Picker(L10n.text("Poster Size"), menuIcon: "square.grid.3x3",
+                                       selection: Binding(get: { posterSize }, set: { size in withAnimation(ContinuousMotion.settle) { posterSize = size } })) {
+                                    ForEach(CatalogPosterSize.allCases) { size in
+                                        switch size {
+                                        case .large: Text(L10n.text("Large")).tag(size)
+                                        case .medium: Text(L10n.text("Medium")).tag(size)
+                                        case .small: Text(L10n.text("Small")).tag(size)
+                                        }
+                                    }
+                                }
+                                .pickerStyle(.menu)
+                                .accessibilityIdentifier("source.posterSize")
+                            }
                         }
                         // Its own name and note (#7202), with the subscription's name beside them.
                         Button { naming = shownSite } label: { Label(L10n.text("Name & Note"), menuIcon: "pencil") }
                             .accessibilityIdentifier("source.alias." + site.key)
+                        if site.mayListDriveLines {
+                            Button { editsLines = true } label: { Label(L10n.text("Cloud Drive Lines"), menuIcon: "arrow.up.arrow.down") }
+                                .accessibilityIdentifier("source.lines." + site.key)
+                        }
+                        SourceHistoryMenu(site: site, origin: origin)
                     } label: {
                         Label(L10n.text("More"), toolbarIcon: "ellipsis")
                     }
@@ -3136,6 +3196,9 @@ private struct SiteContentView: View {
         // An UP主's space names them in its hero; a title over it only repeated it.
         #if !os(tvOS)
         .sheet(item: $naming) { SourceAliasEditor(site: $0, origin: origin) }
+        #if !os(tvOS)
+        .sheet(isPresented: $editsLines) { SourceLineRulePage(site: site, origin: origin) }
+        #endif
         #endif
         // Under the viewer's name for it, renamed here too (#7202).
         .screenTitle(isBilibiliSpace ? "" : folder?.name ?? shownSite.name, shown: showsTopTitle).task {
@@ -3184,27 +3247,41 @@ private struct SiteContentView: View {
         [origin.absoluteString, site.key, folder?.id ?? "", browser.category, browser.query].joined(separator: "\u{1}")
     }
     private func videoGrid(landscape: Bool, shape: Double) -> some View {
-        LazyVGrid(columns: landscape ? BilibiliVideoTile.columns : Layout.coverColumns(shape), spacing: Layout.gridRowSpacing) {
+        LazyVGrid(columns: landscape ? BilibiliVideoTile.columns : Layout.coverColumns(shape, size: gridSize), spacing: Layout.gridRowSpacing) {
             ForEach(browser.videos) { video in
                 Group {
-                    // An index source (a ranking or list site) names titles; other sources play them. Its
-                    // lists (a chart, a playlist) open as lists of their titles (#3739).
-                    if isIndex && video.namesTitle {
-                        Button { store.searchVideos(video.name) } label: { cover(video, shape: shape) }.cardButton()
-                    } else if landscape {
-                        RouteLink { CatalogDestination(video: video, client: client) } label: { BilibiliVideoTile(video: video, width: nil) }.cardButton()
-                    } else if site.isCloudFiles, let file = CloudFilesSource.file(of: video) {
-                        // A drive's folders and videos with the posters their names find (#880).
-                        CloudPosterLink(file: file, client: client, parent: folder?.name) { CatalogDestination(video: video, client: client) }
+                    #if os(tvOS)
+                    // These entries show a QR for the worker's loopback server as their poster. Offer a
+                    // phone session instead. Other entries can still open one from their detail page.
+                    if site.isCatPawOpen && ["openInternalWebsite", "config-center"].contains(video.id) {
+                        PhonePanelButton(client: client, videoID: video.id)
                     } else {
-                        RouteLink { CatalogDestination(video: video, client: client) } label: { cover(video, shape: shape) }.cardButton()
+                        catalogTile(video, landscape: landscape, shape: shape)
                     }
+                    #else
+                    catalogTile(video, landscape: landscape, shape: shape)
+                    #endif
                 }
                 .onAppear { loadMore(after: video) }
             }
         }
         .levelsPosterTitles(allowsFullTitles: true)
     }
+    @ViewBuilder private func catalogTile(_ video: Video, landscape: Bool, shape: Double) -> some View {
+        // An index source (a ranking or list site) names titles; other sources play them. Its
+        // lists (a chart, a playlist) open as lists of their titles (#3739).
+        if isIndex && video.namesTitle {
+            Button { store.searchVideos(video.name) } label: { cover(video, shape: shape) }.cardButton()
+        } else if landscape {
+            RouteLink { CatalogDestination(video: video, client: client) } label: { BilibiliVideoTile(video: video, width: nil) }.cardButton()
+        } else if site.isCloudFiles, let file = CloudFilesSource.file(of: video) {
+            // A drive's folders and videos with the posters their names find (#880).
+            CloudPosterLink(file: file, client: client, parent: folder?.name) { CatalogDestination(video: video, client: client) }
+        } else {
+            RouteLink { CatalogDestination(video: video, client: client) } label: { cover(video, shape: shape) }.cardButton()
+        }
+    }
+
     /// The last title coming on screen appends the next page, so scrolling never stops at a page boundary. A failed page
     /// waits for the footer's Retry instead.
     private func loadMore(after video: Video) {
@@ -3216,9 +3293,22 @@ private struct SiteContentView: View {
     private var offersList: Bool { !showsBilibiliTiles && !site.isCloudFiles }
     private var showsList: Bool { listLayout && offersList }
     #endif
+    /// The size chosen for the grid; the layouts that have no list keep their own.
+    private var gridSize: CatalogPosterSize {
+        #if os(tvOS)
+        return .medium
+        #else
+        return offersList ? posterSize : .medium
+        #endif
+    }
     private func cover(_ video: Video, shape: Double) -> PosterCard {
         let key = coverKey, listed = browser.videos.count, covers = covers
-        return PosterCard(video: video, shape: shape) { aspect in covers.add(aspect, id: video.id, listed: listed, key: key) }
+        var card = PosterCard(video: video, shape: shape) { aspect in covers.add(aspect, id: video.id, listed: listed, key: key) }
+        // Which titles are favorites already, seen while browsing (#10487). An index source only names titles.
+        if !(isIndex && video.namesTitle) {
+            card.favorite = store.favorites.contains(.video(FavoriteVideo(origin: client.origin, site: client.site, video: video)))
+        }
+        return card
     }
     #if os(iOS)
     private var sourceSwitchLabel: some View {
@@ -3479,12 +3569,18 @@ enum CategoryFilterRows {
 struct CategoryFilterBar: View {
     let filters: [CategoryFilter]
     let choices: [String: String]
+    /// Where the last picked set is remembered (#10339); nil remembers nothing.
+    var memoryKey: String? = nil
     let choose: ([String: String]) -> Void
+    @State private var lastUsed: [String: String]?
     #if os(macOS)
     @State private var open: String?
     #endif
     #if os(iOS)
     @AppStorage(CategoryFilterRows.key) private var expandsRows = false
+    /// The long filter whose choices are being searched (#11007, item 5), shown as a sheet: a menu
+    /// cannot hold a search box, so a searchable filter's chip opens this instead of its menu.
+    @State private var searching: CategoryFilter?
     #endif
 
     private func value(_ filter: CategoryFilter) -> String { choices[filter.key] ?? filter.initial }
@@ -3500,9 +3596,21 @@ struct CategoryFilterBar: View {
         guard value(filter) != option else { return }
         var next = choices
         next[filter.key] = option
+        if let memoryKey {
+            CategoryFilterMemory.save(next, for: filters, scope: memoryKey)
+            lastUsed = CategoryFilterMemory.last(for: filters, scope: memoryKey)
+        }
         choose(next)
     }
     private func reset() { choose(CategoryFilter.initialChoices(filters)) }
+    /// The remembered set, while it isn't the one already showing.
+    private var offeredLast: [String: String]? {
+        guard let lastUsed, filters.contains(where: { value($0) != lastUsed[$0.key] }) else { return nil }
+        return lastUsed
+    }
+    private func loadLast() {
+        lastUsed = memoryKey.flatMap { CategoryFilterMemory.last(for: filters, scope: $0) }
+    }
 
     var body: some View {
         #if os(macOS)
@@ -3515,6 +3623,12 @@ struct CategoryFilterBar: View {
                     }
                     .accessibilityIdentifier("site.filter.\(filter.key)")
             }
+            if let offeredLast {
+                Button { choose(offeredLast) } label: {
+                    Label(L10n.text("Last Filters"), systemImage: "clock.arrow.circlepath").font(.system(size: 13)).padding(.horizontal, 12).frame(height: 30)
+                        .contentShape(Capsule())
+                }.buttonStyle(.plain).accessibilityIdentifier("site.filters.last")
+            }
             if anyChanged {
                 Button(action: reset) {
                     Label(L10n.text("Reset Filters"), systemImage: "xmark").font(.system(size: 13)).padding(.horizontal, 12).frame(height: 30)
@@ -3523,6 +3637,7 @@ struct CategoryFilterBar: View {
             }
         }
         .accessibilityIdentifier("site.filters")
+        .onChange(of: memoryKey, initial: true) { loadLast() }
         #if DEBUG
         // `-qaOpenFilter <key>` opens that filter's choices, for screenshots.
         .task { if let key = UserDefaults.standard.string(forKey: "qaOpenFilter") { try? await Task.sleep(for: .seconds(1)); open = key } }
@@ -3536,6 +3651,11 @@ struct CategoryFilterBar: View {
                         .buttonStyle(DiscoverTVChipStyle(active: changed(filter)))
                         .accessibilityIdentifier("site.filter.\(filter.key)")
                 }
+                if let offeredLast {
+                    Button { choose(offeredLast) } label: { Label(L10n.text("Last Filters"), systemImage: "clock.arrow.circlepath") }
+                        .buttonStyle(DiscoverTVChipStyle(active: false))
+                        .accessibilityIdentifier("site.filters.last")
+                }
                 if anyChanged {
                     Button(action: reset) { Label(L10n.text("Reset Filters"), systemImage: "xmark") }
                         .buttonStyle(DiscoverTVChipStyle(active: false))
@@ -3545,6 +3665,7 @@ struct CategoryFilterBar: View {
         }
         .scrollIndicators(.hidden).scrollClipDisabled().focusSection()
         .accessibilityIdentifier("site.filters")
+        .onChange(of: memoryKey, initial: true) { loadLast() }
         #else
         if expandsRows {
             expandedRows
@@ -3553,8 +3674,22 @@ struct CategoryFilterBar: View {
                 GlassGroup(spacing: 8) {
                     HStack(spacing: 8) {
                         ForEach(filters) { filter in
-                            Menu { picker(filter) } label: { FilterChipLabel(title: title(filter)) }
-                                .accessibilityIdentifier("site.filter.\(filter.key)")
+                            if filter.isSearchable {
+                                Button { searching = filter } label: { FilterChipLabel(title: title(filter)) }
+                                    .buttonStyle(.plain)
+                                    .accessibilityIdentifier("site.filter.\(filter.key)")
+                            } else {
+                                Menu { picker(filter) } label: { FilterChipLabel(title: title(filter)) }
+                                    .accessibilityIdentifier("site.filter.\(filter.key)")
+                            }
+                        }
+                        if let offeredLast {
+                            Button { choose(offeredLast) } label: {
+                                Label(L10n.text("Last Filters"), systemImage: "clock.arrow.circlepath")
+                                    .font(.subheadline.weight(.semibold)).padding(.horizontal, 12).frame(height: 38)
+                                    .glassSurface(.regular, in: Capsule())
+                            }
+                            .accessibilityIdentifier("site.filters.last")
                         }
                         if anyChanged {
                             Button(action: reset) { Image(systemName: "xmark").frame(width: 38, height: 38).glassSurface(.regular, in: Circle()) }
@@ -3566,6 +3701,10 @@ struct CategoryFilterBar: View {
             .scrollIndicators(.hidden).scrollClipDisabled().frame(height: 38)
             .tint(.primary)
             .accessibilityIdentifier("site.filters")
+            .onChange(of: memoryKey, initial: true) { loadLast() }
+            .sheet(item: $searching) { filter in
+                CategoryFilterSearchSheet(filter: filter, selected: value(filter)) { pick(filter, $0) }
+            }
         }
         #endif
     }
@@ -3599,8 +3738,24 @@ struct CategoryFilterBar: View {
                             }
                         }.padding(.vertical, 4)
                     }
+                    if filter.isSearchable {
+                        // 400 chips sideways are no easier to search than 400 menu rows (#11007, item 5).
+                        Button { searching = filter } label: {
+                            Image(systemName: "magnifyingglass").frame(width: 38, height: 38)
+                                .glassSurface(.regular, in: Circle())
+                        }
+                        .accessibilityLabel(L10n.text("Search %@", filter.name))
+                        .accessibilityIdentifier("site.filter.\(filter.key).search")
+                    }
                 }
                 .accessibilityIdentifier("site.filter.\(filter.key)")
+            }
+            if let offeredLast {
+                Button { choose(offeredLast) } label: {
+                    Label(L10n.text("Last Filters"), systemImage: "clock.arrow.circlepath").font(.subheadline.weight(.semibold))
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("site.filters.last")
             }
             if anyChanged {
                 Button(action: reset) {
@@ -3612,24 +3767,21 @@ struct CategoryFilterBar: View {
         }
         .tint(.primary)
         .accessibilityIdentifier("site.filters")
+        .onChange(of: memoryKey, initial: true) { loadLast() }
+        .sheet(item: $searching) { filter in
+            CategoryFilterSearchSheet(filter: filter, selected: value(filter)) { pick(filter, $0) }
+        }
     }
     #endif
 
     #if os(macOS)
-    /// The filter's choices as Discover's filter popovers lay them out; a long list (years) scrolls.
+    /// The filter's choices as Discover's filter popovers lay them out; a long list (years) scrolls, and
+    /// a searchable one (#11007, item 5) carries a search box over the grid.
     private func panel(_ filter: CategoryFilter) -> some View {
-        let grid = LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3), spacing: 8) {
-            ForEach(filter.options, id: \.value) { option in
-                FilterChoiceButton(title: option.name, selected: value(filter) == option.value) {
-                    pick(filter, option.value)
-                    open = nil
-                }
-            }
-        }.padding(14)
-        return Group {
-            if filter.options.count > 30 { ScrollView { grid }.frame(height: 340) } else { grid }
+        CategoryFilterPanel(filter: filter, selected: value(filter)) { option in
+            pick(filter, option)
+            open = nil
         }
-        .frame(width: 360)
     }
     #else
     private func picker(_ filter: CategoryFilter) -> some View {
@@ -3639,6 +3791,90 @@ struct CategoryFilterBar: View {
     }
     #endif
 }
+
+#if os(iOS)
+/// A long filter's choices as a searchable list (#11007, item 5): typing narrows the 400 names to the
+/// ones containing the text, and tapping one picks it through the same `pick` the menus use. Apple TV
+/// keeps its focus menu instead: typing a name with the remote costs more than scrolling to it, and a
+/// sheet over a pushed page is what the TV pages avoid.
+private struct CategoryFilterSearchSheet: View {
+    let filter: CategoryFilter
+    let selected: String
+    let pick: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(filter.matchingOptions(query: query), id: \.value) { option in
+                    Button {
+                        pick(option.value)
+                        dismiss()
+                    } label: {
+                        HStack {
+                            Text(option.name).foregroundStyle(.primary)
+                            Spacer()
+                            if option.value == selected { Image(systemName: "checkmark").foregroundStyle(.tint) }
+                        }.contentShape(Rectangle())
+                    }
+                }
+                if filter.matchingOptions(query: query).isEmpty {
+                    Text(L10n.text("No Matching Options")).foregroundStyle(.secondary)
+                }
+            }
+            .searchable(text: $query, prompt: Text(L10n.text("Search %@", filter.name)))
+            .navigationTitle(filter.name)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(L10n.text("Cancel")) { dismiss() }
+                }
+            }
+        }
+        .accessibilityIdentifier("site.filter.\(filter.key).searchSheet")
+    }
+}
+#endif
+
+#if os(macOS)
+/// The Mac filter popover's contents: the choices in a grid, a long list scrolling, and past the
+/// searchable line (#11007, item 5) a search box over the grid narrowing it as the viewer types.
+private struct CategoryFilterPanel: View {
+    let filter: CategoryFilter
+    let selected: String
+    let pick: (String) -> Void
+    @State private var query = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if filter.isSearchable {
+                TextField(L10n.text("Search %@", filter.name), text: $query)
+                    .textFieldStyle(.roundedBorder)
+                    .autocorrectionDisabled()
+                    .accessibilityIdentifier("site.filter.\(filter.key).search")
+            }
+            if filter.matchingOptions(query: query).isEmpty {
+                Text(L10n.text("No Matching Options")).foregroundStyle(.secondary)
+            } else if filter.options.count > CategoryFilter.searchableOptionCount {
+                ScrollView { grid }.frame(height: 340)
+            } else {
+                grid
+            }
+        }
+        .padding(14)
+        .frame(width: 360)
+    }
+
+    private var grid: some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3), spacing: 8) {
+            ForEach(filter.matchingOptions(query: query), id: \.value) { option in
+                FilterChoiceButton(title: option.name, selected: selected == option.value) { pick(option.value) }
+            }
+        }
+    }
+}
+#endif
 
 /// Where a listed title opens: its details, for a drive source's folder the folder's listing, and for a plugin
 /// setting listed among titles (`Video.action`) that setting.
@@ -3829,9 +4065,8 @@ struct PluginActionPage: View {
 /// has to keep running to answer it; other links open as links do. Apple TV has no browser: its codes are scanned.
 private struct PluginCodeLink: View {
     let image: Data
-    @State private var link: URL?
-    @State private var showsPage = false
-    @Environment(\.openURL) private var openURL
+    @Binding var link: URL?
+    let open: (URL) -> Void
 
     var body: some View {
         #if os(tvOS)
@@ -3845,19 +4080,6 @@ private struct PluginCodeLink: View {
             }
         }
         .task(id: image) { link = await Self.decode(image) }
-        #if os(iOS)
-        .sheet(isPresented: $showsPage) {
-            if let link { ConfigCenterView { ConfigCenter.local(link) ?? link } }
-        }
-        #endif
-        #endif
-    }
-
-    private func open(_ url: URL) {
-        #if os(iOS)
-        if ConfigCenter.local(url) != nil { showsPage = true } else { openURL(url) }
-        #else
-        openURL(ConfigCenter.local(url) ?? url)
         #endif
     }
 
@@ -3980,11 +4202,28 @@ private struct PluginNodeView: View {
     }
     let node: PluginNode
     let context: Context
+    /// The address a QR-code picture carries, decoded by `PluginCodeLink`; tapping the picture opens it too.
+    @State private var codeLink: URL?
+    @State private var showsConfigPage = false
+    @Environment(\.openURL) private var openURL
     private var scale: Double { PluginWindowView.scale }
 
     var body: some View {
         content
             .opacity(node.enabled ? (node.alpha ?? 1) : 0.45)
+            #if os(iOS) || os(macOS)
+            .sheet(isPresented: $showsConfigPage) {
+                if let codeLink { ConfigCenterView { ConfigCenter.local(codeLink) ?? codeLink } }
+            }
+            #endif
+    }
+
+    /// A QR code's link opens in the app when it points at this device's config center; other links open as links do.
+    private func openCodeLink(_ url: URL) {
+        #if os(iOS) || os(macOS)
+        if ConfigCenter.local(url) != nil { showsConfigPage = true; return }
+        #endif
+        openURL(url)
     }
 
     @ViewBuilder private var content: some View {
@@ -3996,7 +4235,7 @@ private struct PluginNodeView: View {
                 .buttonStyle(.bordered).disabled(!node.enabled)
         case .input: field
         case .check, .switch:
-            Toggle(isOn: Binding(get: { node.checked }, set: { context.change(node, .on($0)) })) { label(node) }
+            Toggle(isOn: Binding(get: { node.checked }, set: { context.change(node, .on($0)) })) { label(node) }.settingsSwitch()
                 .disabled(!node.enabled)
         case .radio:
             Button { if !node.checked { context.change(node, .on(true)) } } label: {
@@ -4011,7 +4250,17 @@ private struct PluginNodeView: View {
             if node.indeterminate { ProgressView().frame(maxWidth: .infinity) }
             else { ProgressView(value: Double(node.progress - node.minimum), total: Double(max(1, node.maximum - node.minimum))) }
         case .slider: slider
-        case .image: tappable(picture)
+        case .image:
+            #if os(iOS) || os(macOS)
+            if !node.touch, let codeLink, ConfigCenter.local(codeLink) != nil {
+                // Tapping the QR code itself opens the config center this device serves.
+                Button { openCodeLink(codeLink) } label: { picture }.buttonStyle(.plain)
+            } else {
+                tappable(picture)
+            }
+            #else
+            tappable(picture)
+            #endif
         case .view: spacer
         }
     }
@@ -4130,7 +4379,7 @@ private struct PluginNodeView: View {
                     .overlay { touchArea }
                     .frame(maxWidth: width, maxHeight: height)
                     .clipped()
-                if !node.touch { PluginCodeLink(image: data) }
+                if !node.touch { PluginCodeLink(image: data, link: $codeLink, open: openCodeLink) }
             }
             .frame(maxWidth: .infinity)
         } else {
@@ -4243,6 +4492,7 @@ struct VideoDetailView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(Store.self) private var store
     @Environment(\.openRoute) private var openRoute
+    @Environment(\.swapRoute) private var swapRoute
     @Environment(\.routePage) private var routePage
     let video: Video
     let client: CatalogClient
@@ -4274,10 +4524,14 @@ struct VideoDetailView: View {
     @State private var playerSession: PlaybackSession?
     /// Settings › Playback: a video started on its page goes Full Screen at once (#1065).
     @StoredSetting(WatchPage.fullScreenKey) private var startsFullScreen = false
-    /// Playback began on the page with Start in Full Screen on: Full Screen once the picture shows.
-    @State private var fullScreenOnStart = false
+    /// The viewer can choose before the source has even found a link (#5015). That choice takes precedence
+    /// over Start in Full Screen for this start only.
+    private enum StartScreen { case fullScreenWhenReady, fullScreen, inline }
+    @State private var startScreen: StartScreen?
     /// iPad: the page's room, inside the safe area (`padPage`).
     @State private var padSize = CGSize.zero
+    #endif
+    #if os(iOS) || os(macOS)
     /// The source's config center, open in the app (`ConfigCenterView`).
     @State private var showsConfigCenter = false
     #endif
@@ -4301,9 +4555,10 @@ struct VideoDetailView: View {
     @State private var lineTags: [String: MediaTags] = [:]
     @AppStorage(MediaBadgeSetting.key) private var showsMediaBadges = true
     /// Settings › Playback: leave the fast lines (极速/流畅…) out of the line picker (#4447).
-    @StoredSetting(PlaybackLineFilter.hideFastKey) private var hideFastLines = false
+    @StoredSetting(PlaybackLineFilter.hideFastKey) private var appHidesFastLines = false
     /// The line the optional preference picked on this visit; a plug-in may still need its own sign-in (#1707).
     @StoredSetting(PreferredCloudLine.key) private var preferredCloudLine = PreferredCloudLine.standard.rawValue
+    @StoredSetting(PreferredCloudLine.orderKey) private var preferredCloudOrder = ""
     @State private var preferenceChosenFlag: String?
     @State private var preferenceNeedsManualPlay = false
     @State private var error: String?
@@ -4325,6 +4580,10 @@ struct VideoDetailView: View {
     @State private var selectedFlag: String?
     /// 倒序: the episode lists show the last episode first. Remembered for every video.
     @AppStorage("episodesReversed") private var reversesEpisodes = false
+    @AppStorage("episodesExpanded") private var expandsEpisodes = false
+    #if !os(tvOS)
+    @State private var episodesTop = PagePlace()
+    #endif
     /// 选集封面: the episodes as picture tiles even when TMDB has no still for them, the source's own cover
     /// standing in, else the episode number on a plate. Off, a source TMDB doesn't know keeps its small cards.
     @AppStorage("episodesShowCovers") private var showsEpisodeCovers = false
@@ -4353,6 +4612,12 @@ struct VideoDetailView: View {
     private var episodeCoverPoster: Video { video.poster != nil ? video : detail ?? video }
     /// Play takes over focus from the loading placeholder; otherwise nothing is focused once details load.
     @FocusState private var playFocused: Bool
+    /// This page's claim on Discover's headline Play, so a page leaving cannot withdraw its successor's.
+    @State private var embedPlayOwner = UUID()
+    #if os(iOS)
+    /// This page hid the music strip (#10490), so leaving it brings the strip back exactly once.
+    @State private var hidMusicStrip = false
+    #endif
     #if os(tvOS)
     /// Apple TV's page: scrolled past the hero (the backdrop frosts), the hero's other buttons, the full synopsis.
     @State private var tvScrolled = false
@@ -4393,7 +4658,14 @@ struct VideoDetailView: View {
         return (detail?.episodes ?? []).map(\.flag).filter { seen.insert($0).inserted }
     }
     /// The lines the picker offers: all of them, or only the original-quality ones with Hide Fast Lines on (#4447).
-    private var flags: [String] { PlaybackLineFilter.visible(allFlags, hideFast: hideFastLines) }
+    /// The source's own order and Hide Fast Lines, else the app's (#7563).
+    private var lineRule: SourceLineRule {
+        store.sourceLines.resolved(for: client, order: PreferredCloudLine.effectiveOrder(primary: PreferredCloudLine(rawValue: preferredCloudLine) ?? .standard,
+                                                                                         rawOrder: preferredCloudOrder), hideFast: appHidesFastLines)
+    }
+    private var cloudOrder: [PreferredCloudLine] { lineRule.order }
+    private var hideFastLines: Bool { lineRule.hideFast }
+    private var flags: [String] { PreferredCloudLine.ordered(PlaybackLineFilter.visible(allFlags, hideFast: hideFastLines), by: cloudOrder) }
     private var activeFlag: String { PlaybackLineFilter.preferredFlag(allFlags, current: selectedFlag, hideFast: hideFastLines) ?? "" }
     /// The active line's episodes. `activeFlag` goes through every episode, so it is read once, not once per episode:
     /// in the filter it made each page update quadratic (4 lines of 1,000 episodes took seconds, and iOS killed the app).
@@ -4439,6 +4711,17 @@ struct VideoDetailView: View {
     var body: some View {
         // The scores' badges open the title's page on their sites (#8751); on Apple TV, without a browser, they stay inert.
         Group { if let embed { embedded(embed) } else { fullPage } }
+            #if os(iOS)
+            // A video's own page: the music strip gives way while it is up (#10490), as it already does
+            // while the video plays. The music plays on, and the strip returns when the page closes.
+            // Discover's title page hides it itself, whether this page is embedded there or not.
+            .onAppear {
+                if embed == nil, !hidMusicStrip { hidMusicStrip = true; store.music.hideStrip() }
+            }
+            .onDisappear {
+                if hidMusicStrip { hidMusicStrip = false; store.music.showStrip() }
+            }
+            #endif
             .environment(\.ratingLinkContext, ratingLinkContext)
             .modifier(FavoriteTypeKeeper(item: videoFavorite(), category: currentVideo().category, details: tmdb.details))
     }
@@ -4563,7 +4846,7 @@ struct VideoDetailView: View {
         }
         #endif
         .onChange(of: choosingQuality) { _, open in if !open && !busy { loadingEpisode = nil } }
-        #if os(iOS)
+        #if os(iOS) || os(macOS)
         .sheet(isPresented: $showsConfigCenter, onDismiss: { Task { await store.refreshBundle(of: client.site, page: configCenterAddress()) } }) { ConfigCenterView { await configCenterAddress() } }
         #endif
         // The source's own sign-in where playback failed, then the episode that needed the account plays. Plugins that
@@ -4903,11 +5186,13 @@ struct VideoDetailView: View {
             if delay > 0, kept == nil { try await Task.sleep(for: .seconds(delay)) }
             #endif
             let value: Video
-            if let kept { value = kept } else { value = try await client.detail(video.id, cached: client.site.type == 3 || client.site.type == 4) }
+            let stored = kept == nil && (client.site.type == 3 || client.site.type == 4) ? await client.storedDetail(video.id) : nil
+            if let shown = kept ?? stored { value = shown } else { value = try await client.detail(video.id) }
             try Task.checkCancellation()
             await workOutEpisodeInfo(value.episodes)
             detail = value
             if let routePage { LoadedDetails.shared.keep(value, page: routePage, id: video.id) }
+            if stored != nil { Task { await refreshEpisodes(of: value) } }
             // A detail that loads with no episodes is as unplayable as one that failed to load (#3524):
             // drop the match and let the next one try, while another match is left. A config-center entry
             // keeps its page instead — it has no episodes by design, and dropping it would hide its settings.
@@ -4918,9 +5203,12 @@ struct VideoDetailView: View {
             if selectedFlag == nil {
                 if let existing = watchedFlag ?? seasonFlag { selectedFlag = existing }
                 else {
-                    let preference = PreferredCloudLine(rawValue: preferredCloudLine) ?? .standard
-                    preferenceChosenFlag = preference.initialFlag(allFlags, hideFast: hideFastLines)
-                    if preferenceChosenFlag != nil { preferenceNeedsManualPlay = !CloudDrive.canAutoPlayPreferred(preference) }
+                    if let matched = PreferredCloudLine.match(allFlags, hideFast: hideFastLines, order: cloudOrder) {
+                        preferenceChosenFlag = matched.flag
+                        preferenceNeedsManualPlay = !CloudDrive.canAutoPlayPreferred(matched.provider)
+                    } else {
+                        preferenceChosenFlag = nil
+                    }
                     selectedFlag = preferenceChosenFlag ?? CloudDrive.preferredFlag(flags)
                 }
             }
@@ -4938,6 +5226,18 @@ struct VideoDetailView: View {
             #endif
         }
     }
+    /// The page opened on the details kept when the video was played, up to six hours ago: the source is asked behind it,
+    /// and episodes it has added since join the list (#10459). Without new ones the page stays as it is.
+    private func refreshEpisodes(of shown: Video) async {
+        guard let fresh = try? await client.detail(video.id), !fresh.episodes.isEmpty else { return }
+        let names = { (video: Video) in Set(video.episodes.map { $0.flag + "\n" + $0.name }) }
+        guard !names(fresh).subtracting(names(shown)).isEmpty else { return }
+        await workOutEpisodeInfo(fresh.episodes)
+        guard detail == shown else { return }
+        Diagnostics.shared.record(.info, "catalog", "new episodes source=\(client.site.key) before=\(shown.episodes.count) now=\(fresh.episodes.count)")
+        detail = fresh
+        if let routePage { LoadedDetails.shared.keep(fresh, page: routePage, id: video.id) }
+    }
     /// What this device knows shows at once; otherwise the lookup starts once the source's details are in (their
     /// synopsis and episodes help tell works of the same name apart).
     private func startTMDB() async {
@@ -4952,7 +5252,7 @@ struct VideoDetailView: View {
     }
     /// A video without episodes. A config center entry (a CatPawOpen bundle's, #311, or a Wex plugin's, #360) opens its page in the app.
     @ViewBuilder private func noEpisodes(_ detail: Video) -> some View {
-        #if os(iOS)
+        #if os(iOS) || os(macOS)
         if ConfigCenter.page(of: detail, site: client.site) != nil {
             Button { showsConfigCenter = true } label: { Label(L10n.text("Open Config Center"), systemImage: "gearshape") }
                 .prominentButton()
@@ -4961,21 +5261,30 @@ struct VideoDetailView: View {
             Text(L10n.text("No playable sources were found for this video.")).foregroundStyle(.secondary)
         }
         #else
-        // Apple TV and the Mac don't open a config center (#651): the app's drive sign-ins reach the source instead.
-        if ConfigCenter.page(of: detail, site: client.site) != nil {
-            VStack(alignment: .leading, spacing: 14) {
-                Text(L10n.text("This source's settings page can't open on this device. Sign in to your drives in Cloud Drive Accounts, and the source uses those sign-ins."))
-                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                RouteLink { CloudDriveView() } label: { Text(L10n.text("Cloud Drive Accounts")) }
-                    .controlButton(prominent: true)
-                    .accessibilityIdentifier("detail.cloudDriveAccounts")
+        if let page = ConfigCenter.page(of: detail, site: client.site) {
+            if client.site.isCatPawOpen && ["/website", "/website/"].contains(page.path()) {
+                PhonePanelButton(client: client, videoID: video.id)
+            } else {
+                driveFallback
             }
         } else {
             Text(L10n.text("No playable sources were found for this video.")).foregroundStyle(.secondary)
         }
         #endif
     }
-    #if os(iOS)
+
+    #if os(tvOS)
+    private var driveFallback: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(L10n.text("This source's settings page can't open on this device. Sign in to your drives in Cloud Drive Accounts, and the source uses those sign-ins."))
+                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            RouteLink { CloudDriveView() } label: { Text(L10n.text("Cloud Drive Accounts")) }
+                .controlButton(prominent: true)
+                .accessibilityIdentifier("detail.cloudDriveAccounts")
+        }
+    }
+    #endif
+    #if os(iOS) || os(macOS)
     /// The config center's address now. Asking the bundle again gives its current port, which changes when iOS took
     /// back its socket while the app was suspended; the page's details can be older than that, or cached.
     private func configCenterAddress() async -> URL? {
@@ -5030,7 +5339,12 @@ struct VideoDetailView: View {
     }
     /// The lookup's progress or its question, then TMDB's cast, facts and notice, under the page's own content.
     @ViewBuilder private var tmdbStatus: some View {
-        TMDBLookupStatus(lookup: tmdb)
+        #if os(tvOS)
+        TMDBLookupStatus(lookup: tmdb, title: currentVideo().name)
+        #else
+        TMDBLookupStatus(lookup: tmdb, title: currentVideo().name,
+                         matchDouban: detail.map(doubanApplies) == true ? { editingDouban = true } : nil)
+        #endif
         // Typing a Douban link with the Siri Remote isn't worth a button on every Apple TV page; a match made on the
         // iPhone, iPad or Mac is per device, and a source's own Douban ID works everywhere.
         #if !os(tvOS)
@@ -5040,7 +5354,8 @@ struct VideoDetailView: View {
             SearchFollowControl(key: TMDBMatchStore.key(source: client.site.key, video: video.id),
                                 details: details, answer: tmdb.answer)
         }
-        if let detail, doubanApplies(detail) {
+        // Without a TMDB match it is in that matcher's menu, in `TMDBLookupStatus`.
+        if let detail, doubanApplies(detail), tmdb.phase != .notFound || currentVideo().name.isEmpty {
             Button { editingDouban = true } label: { Label(L10n.text("Match Douban Title"), systemImage: "link") }
                 .accessibilityIdentifier("detail.douban.match")
         }
@@ -5237,10 +5552,10 @@ struct VideoDetailView: View {
                 ViewThatFits(in: .horizontal) {
                     #if os(iOS)
                     // Change Source named where there is room (an iPad): the bare magnifying glass wasn't found (#3728).
-                    HStack(spacing: 10) { playButton(first, continuation: continues); downloadButton(iconOnly: false); videoFavoriteButton; searchOtherSourcesButton(labeled: true) }
+                    HStack(spacing: 10) { playButton(first, continuation: continues); watchTogetherButton(first); downloadButton(iconOnly: false); videoFavoriteButton; searchOtherSourcesButton(labeled: true) }
                     #endif
-                    HStack(spacing: 10) { playButton(first, continuation: continues); downloadButton(iconOnly: false); videoFavoriteButton; searchOtherSourcesButton() }
-                    HStack(spacing: 10) { playButton(first, continuation: continues); downloadButton(iconOnly: true); videoFavoriteButton; searchOtherSourcesButton() }
+                    HStack(spacing: 10) { playButton(first, continuation: continues); watchTogetherButton(first); downloadButton(iconOnly: false); videoFavoriteButton; searchOtherSourcesButton() }
+                    HStack(spacing: 10) { playButton(first, continuation: continues); watchTogetherButton(first); downloadButton(iconOnly: true); videoFavoriteButton; searchOtherSourcesButton() }
                 }
             } else {
                 // No episodes to play, but the title can still be saved and sought on another source (#5490, #2434).
@@ -5353,7 +5668,8 @@ struct VideoDetailView: View {
 
     #if !os(tvOS)
     /// What was chosen in Change Source, done once its sheet has gone, so nothing is pushed or switched under a sheet
-    /// still closing: another source's page for the title opens on top of this one, or Search searches every source.
+    /// still closing: another source's page for the title takes this one's place, so Back leaves the title however many
+    /// sources were tried (#10350), or Search searches every source.
     private func finishSourceChoice() {
         guard let choice = sourceChoice else { return }
         sourceChoice = nil
@@ -5361,7 +5677,8 @@ struct VideoDetailView: View {
         case .searchAll:
             searchOtherSources()
         case .source(let match):
-            guard let config = store.subscription, let openRoute else { return }
+            // A page that isn't a route on the stack has nothing there to swap: the new one goes on top of it.
+            guard let config = store.subscription, let open = (routePage == nil ? nil : swapRoute) ?? openRoute else { return }
             // This page's copy is dead (its details never loaded) and the title is a favorite: the copy
             // just chosen takes its place in Favorites, in the same spot (#4775). A page that loaded is
             // only being compared, so its favorite stays where it was.
@@ -5370,11 +5687,25 @@ struct VideoDetailView: View {
                                         with: .video(FavoriteVideo(origin: config.origin, site: match.site, video: match.video)))
             }
             let client = CatalogClient(site: match.site, origin: config.origin, jarURL: config.spiderURL).applying(config)
-            openRoute(Route { AnyView(CatalogDestination(video: match.video, client: client)) })
+            open(Route { AnyView(CatalogDestination(video: match.video, client: client)) })
         }
     }
     #endif
 
+    /// A room for this title, from this source for the viewer and from their own for everyone else.
+    private func watchTogetherButton(_ episode: Episode) -> some View {
+        let title = L10n.text("Watch Together")
+        return Button { watchTogether(episode) } label: { Text(Image(systemName: watchTogetherSymbol)).font(.headline).lineLimit(1).fixedSize() }
+            .controlButton().appControlSize(.large)
+            .accessibilityLabel(title).help(title)
+            .accessibilityIdentifier("detail.watchTogether")
+    }
+    /// Watch Together on a Bilibili video's page.
+    var bilibiliTogether: (() -> Void)? { headlineEpisode.map { headline in { watchTogether(headline.episode) } } }
+    private func watchTogether(_ episode: Episode) {
+        let video = currentVideo()
+        WatchTogether.shared.open(WatchTitle(video, details: tmdb.details).at(episode, in: video), copy: WatchCopy(client: client, video: video, episode: episode), store: store)
+    }
     /// Change Source beside Play, Cache and the heart (`changeSource`).
     /// `labeled`: with its name, Change Source, where the row has room.
     private func searchOtherSourcesButton(labeled: Bool = false) -> some View {
@@ -5578,6 +5909,30 @@ struct VideoDetailView: View {
         .accessibilityLabel(L10n.text("Reverse Order"))
         .accessibilityAddTraits(reversesEpisodes ? .isSelected : [])
         .accessibilityIdentifier("episodes.reverse")
+    }
+
+    /// The row opened into a grid under its heading, or folded back (#11375). Remembered, so a viewer who prefers the grid
+    /// has it on every title.
+    private func expandEpisodes(_ expands: Bool) {
+        // Folding from far down a long grid would leave the page somewhere below the episodes.
+        if !expands { episodesTop.reveal() }
+        withAnimation(ContinuousMotion.settle) { expandsEpisodes = expands }
+    }
+
+    /// Under the row, and where All is while the grid is open, so it folds from either end.
+    private func episodeExpandButton(_ expands: Bool) -> some View {
+        Button { expandEpisodes(expands) } label: {
+            HStack(spacing: 5) {
+                Text(L10n.text(expands ? "Expand" : "Collapse"))
+                Image(systemName: "chevron.down").font(.caption.weight(.semibold)).rotationEffect(.degrees(expands ? 0 : 180))
+            }
+            .font(.subheadline).foregroundStyle(.secondary).lineLimit(1).fixedSize()
+            .padding(.horizontal, 14).frame(minHeight: 32)
+            .glassOrFill(.regular.interactive(), Color.clear, in: Capsule())
+            .frame(minHeight: 44).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(expands ? "episodes.expand" : "episodes.collapse")
     }
 
     /// The small button beside 倒序 that turns the episode lists into picture tiles (选集封面), for a source
@@ -6018,9 +6373,9 @@ struct VideoDetailView: View {
         // The clock and battery stay above the player, light on its black as iOS picks in either appearance (#514);
         // in Full Screen the player shows them with its controls (#901).
         .toolbar(.hidden, for: .navigationBar)
-        .background { EdgeSwipeBack(enabled: !fullScreen, pictureHeight: playerHeight, goBack: { dismiss() }) }
+        .background { EdgeSwipeBack(enabled: !fullScreen, pictureHeight: playerHeight, goBack: leaveWatchPage) }
         .toolbar(.hidden, for: .tabBar)
-        .background { HoldTabBarHidden() }
+        .background { HoldTabBarHidden(givesStripToPage: true) }
         .onAppear {
             store.watchPageScopes.formUnion(watchScopes)
             PlayerOrientation.holdPortrait(true)
@@ -6037,7 +6392,10 @@ struct VideoDetailView: View {
             let unfolded = WatchPage.unfolded
             // Leaving the page ends its playback, as the full-screen player's Back does. Unfolding iPhone Duo to its
             // inner display hands playback over to the full-screen cover instead (#1967, #1528, #2103).
-            if !unfolded, watchChannel != nil { store.playing = nil }
+            if !unfolded {
+                if watchChannel != nil { store.playing = nil }
+                if resumingHere { store.cancelResume() }
+            }
             store.watchPageScopes.subtract(watchScopes)
             store.watchPageScopes.subtract(store.switchedSourceScopes.filter { watchScopes.contains($0.value) }.map(\.key))
             if fullScreen {
@@ -6046,22 +6404,6 @@ struct VideoDetailView: View {
             }
             turnedFullScreen = false
             PlayerOrientation.holdPortrait(false)
-        }
-        .onChange(of: watchChannel == nil) { _, ended in
-            playerStarted = false
-            if ended { playerSession = nil }
-            if ended && fullScreen { setFullScreen(landscape: false) }
-            // Started with the phone already sideways: Full Screen at once, as turning it would.
-            if !ended { fullScreenOnStart = startsFullScreen && !fullScreen; phoneTurned() }
-        }
-        // Start in Full Screen: once the picture shows, so the phone turns for a picture wider than tall and stays
-        // upright for a portrait one, as the Full Screen button does. Another episode starting in the page's player
-        // (Next, auto-play) leaves the page as the viewer left it.
-        .onChange(of: playerStarted) { _, started in
-            guard started, fullScreenOnStart else { return }
-            fullScreenOnStart = false
-            guard !fullScreen, let session = playerSession, session.error == nil else { return }
-            setFullScreen(landscape: FullScreenOrientation.current().landscape(pictureLandscape: session.pictureLandscape))
         }
         .sheet(isPresented: $showsAllEpisodes) { allEpisodes }
     }
@@ -6135,18 +6477,10 @@ struct VideoDetailView: View {
         // Leaving the page ends its playback, as on the iPhone.
         .onDisappear {
             if watchChannel != nil { store.playing = nil }
+            if resumingHere { store.cancelResume() }
             store.watchPageScopes.subtract(watchScopes)
             store.watchPageScopes.subtract(store.switchedSourceScopes.filter { watchScopes.contains($0.value) }.map(\.key))
             fullScreen = false
-        }
-        .onChange(of: watchChannel == nil) { _, ended in
-            playerStarted = false
-            if ended { playerSession = nil; fullScreen = false } else { fullScreenOnStart = startsFullScreen && !fullScreen }
-        }
-        .onChange(of: playerStarted) { _, started in
-            guard started, fullScreenOnStart else { return }
-            fullScreenOnStart = false
-            if !fullScreen, let session = playerSession, session.error == nil { setFullScreen(landscape: false) }
         }
     }
 
@@ -6184,6 +6518,7 @@ struct VideoDetailView: View {
     /// The X on the page's player: the video, or the wait for it, ends and the cover is back.
     private func stopPadPlayer() {
         requestTask?.cancel()
+        if resumingHere { store.cancelResume() }
         store.cancelEpisodeSelection()
         if watchChannel != nil { store.playing = nil }
     }
@@ -6192,19 +6527,81 @@ struct VideoDetailView: View {
     @MainActor private static var qaOpenedAll = false
     #endif
 
+    /// Stops any in-flight load, history resume, or active playback right away when leaving the watch page (#10937).
+    private func leaveWatchPage() {
+        requestTask?.cancel()
+        if resumingHere { store.cancelResume() }
+        dismiss()
+    }
+
+    private var resumingHere: Bool {
+        store.resumingHistoryID.map { watchScopes.contains($0) } == true
+    }
+
+    /// An episode or a resume on this page, not just the title's details coming in.
+    private var resolvingPlayback: Bool { loadingEpisode != nil || resumingHere }
+
     @ViewBuilder private var watchPlayer: some View {
         // One cover from opening the page to the first picture: the player's own wait stays under it, so nothing
         // swaps or flickers on the way.
         let covered = watchChannel == nil || (!playerStarted && !fullScreen)
         ZStack {
             if let channel = watchChannel {
-                PlaybackView(channel: channel, watch: WatchPlayback(fullScreen: fullScreen, toggleFullScreen: setFullScreen,
-                                                                    leave: { if showsPadPage { stopPadPlayer() } else { dismiss() } }, stops: showsPadPage,
+                PlaybackView(channel: channel, watch: WatchPlayback(fullScreen: fullScreen, toggleFullScreen: toggleWatchFullScreen,
+                                                                    leave: { if showsPadPage { stopPadPlayer() } else { leaveWatchPage() } }, stops: showsPadPage,
                                                                     started: { playerStarted = $0 }, opened: { playerSession = $0 }))
             }
             if covered { watchCover.transition(.opacity) }
         }
         .animation(covered ? .easeOut(duration: 0.35) : nil, value: covered)
+        .onChange(of: watchChannel?.id) { old, new in
+            // Next and auto-play leave the screen as the viewer left it, even if the last picture had no size.
+            if old != nil, new != nil { startScreen = nil; return }
+            playerStarted = false
+            if new == nil {
+                playerSession = nil
+                if fullScreen { setFullScreen(landscape: false) }
+                startScreen = nil
+            } else if startScreen == nil {
+                if startsFullScreen && !fullScreen { startScreen = .fullScreenWhenReady }
+                // Started with the phone already sideways: Full Screen at once, as turning it would.
+                if watchLayout { phoneTurned() }
+            }
+        }
+        // A failed link or a cancelled choice leaves its message and the episode list back on the page.
+        .onChange(of: resolvingPlayback) { _, resolving in
+            guard !resolving, watchChannel == nil else { return }
+            if fullScreen { setFullScreen(landscape: false) }
+            startScreen = nil
+        }
+        // The viewer turned the player while it waited. Even if they turn it back, leave it their way.
+        .onChange(of: verticalSizeClass) { _, size in
+            if size == .compact, startScreen == .fullScreen { startScreen = nil }
+        }
+        .onChange(of: startLandscape) { _, landscape in
+            guard let landscape, let session = playerSession else { return }
+            defer { startScreen = nil }
+            if session.error != nil {
+                if fullScreen && startScreen == .fullScreen { setFullScreen(landscape: false) }
+            } else if startScreen == .fullScreenWhenReady && !fullScreen {
+                setFullScreen(landscape: landscape)
+            } else if startScreen == .fullScreen, fullScreen, landscape, !PlayerOrientation.holding, PlayerOrientation.mask != .landscape {
+                PlayerOrientation.set(landscape: true)
+            }
+        }
+        .onDisappear { startScreen = nil }
+    }
+
+    /// A picture can arrive before its size. If the cover already fills the screen, wait for the size too
+    /// before deciding which way to turn (#5015).
+    private var startLandscape: Bool? {
+        guard playerStarted, let startScreen, let session = playerSession else { return nil }
+        guard watchLayout, startScreen != .inline, session.error == nil else { return false }
+        let orientation = FullScreenOrientation.current()
+        if startScreen == .fullScreen, orientation == .automatic {
+            return session.pictureLandscape ?? PictureShape.landscape(session.subtitles.pictureSize)
+        }
+        return orientation.landscape(pictureLandscape: session.pictureLandscape)
     }
 
     /// The cover's words while it waits: the source finding the episode's link, then the page's player getting it ready.
@@ -6214,6 +6611,12 @@ struct VideoDetailView: View {
         }
         let progress = LoadingProgress.source(client.site, origin: client.origin, title: busyTitle)
         return PlaybackWait(message: progress.title, detail: progress.detail)
+    }
+
+    /// Only the viewer's Back or Full Screen button overrides Start in Full Screen for this start.
+    private func toggleWatchFullScreen(landscape: Bool) {
+        startScreen = playerStarted ? nil : (fullScreen ? .inline : .fullScreen)
+        setFullScreen(landscape: landscape)
     }
 
     private func setFullScreen(landscape: Bool) {
@@ -6232,10 +6635,10 @@ struct VideoDetailView: View {
     /// it upright again returns to the page. The watch page holds the interface upright (`PlayerOrientation`), so it
     /// doesn't turn by itself: this listens to the phone's own turning instead.
     private func phoneTurned() {
-        guard watchChannel != nil, PlayerOrientation.available, scenePhase == .active else { return }
+        guard watchChannel != nil, PlayerOrientation.available, !PlayerOrientation.holding, scenePhase == .active else { return }
         switch UIDevice.current.orientation {
         case .landscapeLeft, .landscapeRight:
-            guard !fullScreen else { return }
+            guard !fullScreen, startScreen != .inline else { return }
             turnedFullScreen = true
             setFullScreen(landscape: true)
         case .portrait:
@@ -6283,15 +6686,29 @@ struct VideoDetailView: View {
                 // Always there, while an episode starts too: hidden until a tap, Back took two (#801). An iPad's page
                 // has the navigation bar's Back, so its player only offers to stop what is starting.
                 if !showsPadPage {
-                    Button { dismiss() } label: { Image(systemName: "chevron.backward").font(.headline).frame(width: 22, height: 22) }
+                    Button {
+                        if fullScreen { toggleWatchFullScreen(landscape: false) } else { leaveWatchPage() }
+                    } label: { Image(systemName: "chevron.backward").font(.headline).frame(width: 22, height: 22) }
                         .chromeButton()
                         .accessibilityLabel(L10n.text("Back"))
                         .padding(8)
-                } else if watchChannel != nil || loadingEpisode != nil {
+                } else if watchChannel != nil || resolvingPlayback {
                     Button { stopPadPlayer() } label: { Image(systemName: "xmark").font(.headline).frame(width: 22, height: 22) }
                         .chromeButton()
                         .accessibilityLabel(L10n.text("Stop"))
                         .padding(8)
+                }
+            }
+            .overlay(alignment: .topTrailing) {
+                if resolvingPlayback || watchChannel != nil {
+                    Button { toggleWatchFullScreen(landscape: false) } label: {
+                        PlayerIcon.image(fullScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                            .font(.headline).frame(width: 22, height: 22)
+                    }
+                    .chromeButton()
+                    .accessibilityLabel(L10n.text(fullScreen ? "Exit Full Screen" : "Full Screen"))
+                    .accessibilityIdentifier("watch.fullScreen")
+                    .padding(8)
                 }
             }
             .foregroundStyle(.white)
@@ -6308,34 +6725,16 @@ struct VideoDetailView: View {
                 BilibiliPhoneVideoPage(bvid: video.id, title: currentVideo().name, synopsis: detail.map(synopsisText) ?? "",
                                        creator: bilibiliCreator, client: client, saved: saved,
                                        toggleSaved: { store.favorites.toggle(videoFavorite()) },
-                                       download: detail?.episodes.isEmpty == false ? { choosingDownloads = true } : nil,
-                                       showsRelated: !splitsPage) {
+                                       download: detail?.episodes.isEmpty == false ? { choosingDownloads = true } : nil, together: bilibiliTogether,
+                                       showsRelated: !splitsPage, player: watchChannel != nil && loadingEpisode == nil ? playerSession : nil) {
                     playbackBanner
                     if detail == nil, let error { errorCard(error) }
                 } parts: {
                     if !splitsPage { watchEpisodes }
                 }
             } else {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(shownTitle(currentVideo().name)).font(.title3.weight(.bold)).fixedSize(horizontal: false, vertical: true)
-                    watchFactsRow
-                    if !ratingValues.isEmpty { RatingBadgeRow(values: ratingValues, size: 14).transition(.opacity) }
-                    mediaBadgeRow()
-                }
-                sourceExtras
-                // Once the details are in, even with no episodes — and once they have failed, too: the heart
-                // and Change Source need none, as a Bilibili page already allows (#5490).
-                if detail != nil || error != nil { watchPlates }
-                playbackBanner
-                tmdbStatus
-                if let detail { watchSynopsis(detail) }
-                if detail != nil {
-                    if !splitsPage { watchEpisodes }
-                    tmdbExtras.padding(.top, 6)
-                } else if let error {
-                    errorCard(error)
-                } else {
-                    DetailSkeleton()
+                LayoutDetail(page: .watch, title: layoutTitle, part: { name, _ in layoutPart(name) }) {
+                    LayoutSections(page: .watch, title: layoutTitle, part: { name, _ in layoutSection(name) ?? layoutPart(name) }) { watchBlocks }
                 }
             }
         }
@@ -6344,6 +6743,68 @@ struct VideoDetailView: View {
         .environment(\.glassControls, true)
         .animation(.smooth(duration: 0.45), value: tmdb.details)
         .animation(.smooth(duration: 0.3), value: tmdb.phase)
+    }
+
+    @ViewBuilder private var watchBlocks: some View {
+        watchHeading
+        sourceExtras
+        // Once the details are in, even with no episodes — and once they have failed, too: the heart
+        // and Change Source need none, as a Bilibili page already allows (#5490).
+        if detail != nil || error != nil { watchPlates }
+        playbackBanner
+        tmdbStatus
+        if let detail { watchSynopsis(detail) }
+        if detail != nil {
+            if !splitsPage { watchEpisodes }
+            tmdbExtras.padding(.top, 6)
+        } else if let error {
+            errorCard(error)
+        } else {
+            DetailSkeleton()
+        }
+    }
+    private var watchHeading: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(shownTitle(currentVideo().name)).font(.title3.weight(.bold)).fixedSize(horizontal: false, vertical: true)
+            watchFactsRow
+            if !ratingValues.isEmpty { RatingBadgeRow(values: ratingValues, size: 14).transition(.opacity) }
+            mediaBadgeRow()
+        }
+    }
+
+    // MARK: Layout projects (ScriptAssets/layouts/guide.md)
+
+    private var layoutTitle: PageData.Title {
+        let video = currentVideo()
+        return .init(name: shownTitle(video.name), overview: detail.map(synopsisText) ?? "", genres: tmdb.details?.genres.joined(separator: " / ") ?? "", source: SourceLabel(client.site.name).text,
+                     year: tmdb.details?.year ?? video.year.flatMap(Int.init), rating: tmdb.details?.rating, minutes: tmdb.details?.runtime.map { Double($0) },
+                     poster: tmdb.details?.poster ?? video.poster, backdrop: tmdb.details?.backdrop)
+    }
+    /// The sections of the page as it is, for a script whose base is standard.
+    private func layoutSection(_ name: String) -> AnyView? {
+        switch name {
+        case "heading": AnyView(watchHeading)
+        case "extras": AnyView(sourceExtras)
+        case "actions": layoutPart("Actions")
+        case "banner": AnyView(playbackBanner)
+        case "tmdb": AnyView(tmdbStatus)
+        case "overview": detail.map { AnyView(watchSynopsis($0)) }
+        case "episodes": layoutPart("Episodes")
+        case "related": detail == nil ? nil : AnyView(tmdbExtras.padding(.top, 6))
+        default: nil
+        }
+    }
+    /// The page's blocks by the names a script has for them; they stand inside the page's margins.
+    private func layoutPart(_ name: String) -> AnyView? {
+        switch name {
+        case "Heading": AnyView(VStack(alignment: .leading, spacing: 20) { watchHeading; sourceExtras; playbackBanner; tmdbStatus }.frame(maxWidth: .infinity, alignment: .leading))
+        case "Actions": detail != nil || error != nil ? AnyView(watchPlates) : nil
+        case "Overview": detail.map { video in AnyView(VStack(alignment: .leading, spacing: 8) { watchSynopsis(video) }) }
+        case "Episodes":
+            if detail != nil { splitsPage ? nil : watchEpisodes } else if let error { AnyView(errorCard(error)) } else { AnyView(DetailSkeleton()) }
+        case "Related": detail == nil ? nil : AnyView(tmdbExtras)
+        default: nil
+        }
     }
 
     #if DEBUG
@@ -6438,6 +6899,10 @@ struct VideoDetailView: View {
                 Button { choosingDownloads = true } label: { WatchPlateLabel(symbol: "arrow.down.circle", caption: L10n.text("Cache")) }
                     .accessibilityLabel(L10n.text("Cache")).accessibilityIdentifier("detail.download")
             }
+            if let episode = headlineEpisode?.episode {
+                Button { watchTogether(episode) } label: { WatchPlateLabel(symbol: "person.2", caption: L10n.text("Together")) }
+                    .accessibilityLabel(L10n.text("Watch Together")).accessibilityIdentifier("detail.watchTogether")
+            }
             Button { store.favorites.toggle(videoFavorite()) } label: {
                 WatchPlateLabel(symbol: "heart", caption: saved ? L10n.text("Saved") : L10n.text("Favorite"), on: saved)
             }
@@ -6461,7 +6926,7 @@ extension VideoDetailView {
     /// owns playback (for example after folding iPhone Duo from its inner display to its outer display).
     private var watchChannel: Channel? {
         #if os(iOS)
-        guard !store.fullScreenPlayerPresented else { return nil }
+        guard !store.fullScreenPlayerPresented, !store.watchLobbyPresented else { return nil }
         #endif
         // Its own episodes, or the same title switched to another source in its player (#3981).
         return store.playing.flatMap { channel in
@@ -6501,15 +6966,16 @@ extension VideoDetailView {
                 let tile = compactTileWidth(items)
                 let compact = tile != nil
                 let stills = showsCompactEpisodes ? [:] : watchStills(items)
+                // More than the row shows at once: there is something to open.
+                let all = items.count > (compact ? 5 : 2), grid = all && expandsEpisodes
                 VStack(alignment: .leading, spacing: 12) {
                     if items.count > 1 || embed != nil {
-                        let all = items.count > (compact ? 5 : 2)
                         ViewThatFits(in: .horizontal) {
                             HStack(alignment: .firstTextBaseline, spacing: 8) {
                                 episodesHeading(items)
                                 Spacer(minLength: 8)
                                 episodesSourceControls(items)
-                                if all { allEpisodesButton }
+                                if grid { episodeExpandButton(false) } else if all { allEpisodesButton }
                                 if embed != nil { embeddedCacheButton }
                             }
                             // Too wide for one line (a long season or source name, a large text size): the line ran off
@@ -6518,12 +6984,13 @@ extension VideoDetailView {
                                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                                     episodesHeading(items)
                                     Spacer(minLength: 8)
-                                    if all { allEpisodesButton }
+                                    if grid { episodeExpandButton(false) } else if all { allEpisodesButton }
                                     if embed != nil { embeddedCacheButton }
                                 }
                                 HStack(spacing: 8) { episodesSourceControls(items) }
                             }
                         }
+                        .background { PagePlace.Finder(place: episodesTop) }
                         if embed != nil { embeddedSource }
                     } else if flags.count > 1 {
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -6553,9 +7020,10 @@ extension VideoDetailView {
                                 .padding(.horizontal, -rowInset)
                         }
                         // Each page is a row of its own, so it opens at its start or at the episode playing.
-                        episodeRow(page.map { Array(items[pages[$0]]) } ?? items, tile: tile, stills: stills).id(page)
+                        episodeRow(page.map { Array(items[pages[$0]]) } ?? items, tile: tile, stills: stills, grid: grid).id(page)
                             // The next episode may be on another page: back to the one that holds it.
                             .onChange(of: currentEpisodeID) { episodePage = nil }
+                        if all { episodeExpandButton(!grid).frame(maxWidth: .infinity) }
                     } else {
                         singleVideoName(items)
                     }
@@ -6620,26 +7088,41 @@ extension VideoDetailView {
     }
 
     /// The row itself, edge to edge. On the Mac, whose mouse wheel doesn't scroll sideways, a `ScrollStrip` with arrows.
-    @ViewBuilder private func episodeRow(_ items: [Episode], tile: CGFloat?, stills: [Episode.ID: TMDBMatch.EpisodeInfo]) -> some View {
-        let marks = watchMarks(items)
-        let cards = LazyHStack(alignment: .top, spacing: stills.isEmpty && (showsCompactEpisodes || !showsEpisodeCovers) ? 8 : 12) {
-            ForEach(shownOrder(items)) { watchEpisodeCard($0, tile: tile, info: stills[$0.id], watch: marks.state($0.id)) }
+    @ViewBuilder private func episodeRow(_ items: [Episode], tile: CGFloat?, stills: [Episode.ID: TMDBMatch.EpisodeInfo], grid: Bool) -> some View {
+        let marks = watchMarks(items), overviews = TMDBEpisodeTile.hasOverviews(stills.values)
+        // Once any episode in the row shows a TMDB still, every episode uses the same tile so unmatched
+        // items (intros, extras) never leave a 54pt card ahead of 200pt stills (#10681).
+        let pictures = !showsCompactEpisodes && (!stills.isEmpty || showsEpisodeCovers)
+        if grid {
+            let gap: CGFloat = pictures ? 12 : 8
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: pictures ? 160 : tile ?? 150), spacing: gap, alignment: .top)], spacing: pictures ? 16 : 8) {
+                ForEach(shownOrder(items)) {
+                    watchEpisodeCard($0, tile: tile, fill: true, info: stills[$0.id], overviews: overviews, pictures: pictures, watch: marks.state($0.id))
+                }
+            }
+            .transition(ContinuousMotion.panelTransition)
+        } else {
+            let cards = LazyHStack(alignment: .top, spacing: pictures ? 12 : 8) {
+                ForEach(shownOrder(items)) { watchEpisodeCard($0, tile: tile, info: stills[$0.id], overviews: overviews, pictures: pictures, watch: marks.state($0.id)) }
+            }
+                .scrollTargetLayout()
+                .padding(.horizontal, rowInset)
+            #if os(macOS)
+            ScrollStrip(scrollTo: currentEpisodeID, overlayArrows: true) { cards }
+                .padding(.horizontal, -rowInset)
+                .transition(ContinuousMotion.panelTransition)
+            #else
+            // scrollPosition rather than ScrollViewReader: scrollTo also scrolls the page's vertical
+            // scroll view, which pushed the title under the player.
+            ScrollView(.horizontal) { cards }
+                .scrollIndicators(.never)
+                .modifier(FollowsEpisode(currentEpisodeID))
+                // Edge to edge, unclipped: the tiles' glass shadow ran past the row and was cut off in a band (#293).
+                .scrollClipDisabled()
+                .padding(.horizontal, -rowInset)
+                .transition(ContinuousMotion.panelTransition)
+            #endif
         }
-            .scrollTargetLayout()
-            .padding(.horizontal, rowInset)
-        #if os(macOS)
-        ScrollStrip(scrollTo: currentEpisodeID, overlayArrows: true) { cards }
-            .padding(.horizontal, -rowInset)
-        #else
-        // scrollPosition rather than ScrollViewReader: scrollTo also scrolls the page's vertical
-        // scroll view, which pushed the title under the player.
-        ScrollView(.horizontal) { cards }
-            .scrollIndicators(.never)
-            .modifier(FollowsEpisode(currentEpisodeID))
-            // Edge to edge, unclipped: the tiles' glass shadow ran past the row and was cut off in a band (#293).
-            .scrollClipDisabled()
-            .padding(.horizontal, -rowInset)
-        #endif
     }
 
     /// The page's margin, which the row and the lines run past to the screen's edges.
@@ -6755,12 +7238,13 @@ extension VideoDetailView {
     /// The width of the small tiles when every name is short (第1集, 01, 4K国语), or nil for two-line cards. The tiles
     /// are as wide as the widest name, at least 64 points: a fixed 64 cut off names of four or five characters such as
     /// 4K国语 or 第100集 (#290). Measures one name, in the same pass that checks their lengths.
+    /// A watched tile's name shrinks a little beside its check (#10284).
     private func compactTileWidth(_ items: [Episode]) -> CGFloat? {
         var widest = "", widestUnits = 0, widestDetail = ""
         for item in items {
             let title = episodeTitle(item)
             // A number of any length is short: 第1000集 turned a long series' small tiles into cards (#8610).
-            guard title.count <= 5 || title.wholeMatch(of: /第\d+[集话話期回]/) != nil else { return nil }
+            guard EpisodeCompactTiles.isShortTitle(title) else { return nil }
             // The line as text: the separators stand in for the badges' outlines (`EpisodeFileDetail`).
             if let detail = episodeDetails[item.id]?.compact, detail.count > widestDetail.count { widestDetail = detail }
             // Chinese and other wide characters take about twice the room of digits and Latin letters.
@@ -6776,8 +7260,7 @@ extension VideoDetailView {
         #endif
         let text = max((widest as NSString).size(withAttributes: [.font: font]).width,
                        (widestDetail as NSString).size(withAttributes: [.font: small]).width)
-        // 8 points of padding on each side, and a little room for the bold of the episode playing.
-        return max(64, (text + 20).rounded(.up))
+        return EpisodeCompactTiles.width(measuredText: text)
     }
 
     /// An episode: a small tile for short names (第1集, 01), a two-line card for long ones, TMDB's still above the name
@@ -6787,8 +7270,8 @@ extension VideoDetailView {
     private var pickerPoster: Video { video.poster != nil ? video : detail ?? video }
 
     /// `card`: the expanded picker's picture card (`EpisodePickerCard`, iPhone and iPad, #6279).
-    private func watchEpisodeCard(_ episode: Episode, tile: CGFloat?, fill: Bool = false, info: TMDBMatch.EpisodeInfo? = nil,
-                                  card: Bool = false, list: Bool = false, watch: EpisodeWatchState = .unwatched, chosen: (() -> Void)? = nil) -> some View {
+    private func watchEpisodeCard(_ episode: Episode, tile: CGFloat?, fill: Bool = false, info: TMDBMatch.EpisodeInfo? = nil, overviews: Bool = false,
+                                  pictures: Bool = false, card: Bool = false, list: Bool = false, watch: EpisodeWatchState = .unwatched, chosen: (() -> Void)? = nil) -> some View {
         let compact = tile != nil
         let current = episode.id == currentEpisodeID
         let saved = download(episode)
@@ -6808,14 +7291,15 @@ extension VideoDetailView {
                 EpisodePickerCard(name: episodeTitle(episode), source: episode.name, label: episodeLabels[episode.id], info: info, detail: detail, current: current, loading: loadingEpisode == episode.id,
                                   downloaded: saved?.status == .completed, watch: watch, backdrops: tmdb.episodeBackdrops,
                                   poster: pickerPoster.poster, posterHeaders: pickerPoster.posterHeaders)
-            } else if !showsCompactEpisodes && (info != nil || showsEpisodeCovers) {
+            } else if !showsCompactEpisodes && (info != nil || pictures || showsEpisodeCovers) {
+                let fallback = tmdb.episodeBackdrops.isEmpty && (pictures || showsEpisodeCovers)
                 TMDBEpisodeTile(name: episodeTitle(episode), info: info, detail: detail, current: current, loading: loadingEpisode == episode.id,
                                 width: fill ? nil : 168,
-                                backdrops: tmdb.episodeBackdrops.isEmpty && showsEpisodeCovers
-                                    ? [pickerPoster.poster].compactMap { $0 } : tmdb.episodeBackdrops,
-                                backdropHeaders: tmdb.episodeBackdrops.isEmpty && showsEpisodeCovers
+                                backdrops: fallback
+                                    ? [embed?.work.backdrop ?? pickerPoster.poster].compactMap { $0 } : tmdb.episodeBackdrops,
+                                backdropHeaders: fallback && embed?.work.backdrop == nil
                                     ? pickerPoster.posterHeaders : [:],
-                                showsOverview: embed != nil, watch: watch, source: episode.name)
+                                showsOverview: embed != nil && overviews, watch: watch, source: episode.name)
                     .overlay(alignment: .topTrailing) { if saved?.status == .completed { DownloadedBadge().padding(4) } }
             } else {
                 let alignment: Alignment = compact ? .center : .leading
@@ -6827,7 +7311,7 @@ extension VideoDetailView {
                         // Cut in the middle, not at the tail: drive filenames share a long common head and differ at
                         // the tail ("2026.09.04-花少世界…第1期上"), so tail truncation made episodes indistinguishable
                         // (#3574; same trick as poster titles, #3244).
-                        Text(episodeTitle(episode)).lineLimit(compact || detail != nil ? 1 : 2).truncationMode(.middle)
+                        Text(episodeTitle(episode)).lineLimit(compact || detail != nil ? 1 : 2).truncationMode(.middle).minimumScaleFactor(compact ? 0.65 : 1)
                             .multilineTextAlignment(compact ? .center : .leading)
                         if let detail { EpisodeFileDetail(detail: detail) }
                     }
@@ -6936,7 +7420,7 @@ extension VideoDetailView {
                         : [GridItem(.adaptive(minimum: pictures ? 160 : tile ?? 150), spacing: pictures ? 12 : 8, alignment: .top)]
                     LazyVGrid(columns: columns, spacing: pictures ? 14 : 8) {
                         ForEach(shownOrder(shown)) {
-                            watchEpisodeCard($0, tile: tile, fill: true, info: stills[$0.id], card: cards, list: sheetListOnly,
+                            watchEpisodeCard($0, tile: tile, fill: true, info: stills[$0.id], overviews: TMDBEpisodeTile.hasOverviews(stills.values), pictures: pictures, card: cards, list: sheetListOnly,
                                              watch: marks.state($0.id)) { showsAllEpisodes = false }
                                 .accessibilityIdentifier("episodes.sheet.item.\($0.id)")
                         }
@@ -6947,7 +7431,7 @@ extension VideoDetailView {
             }
             // At the episode playing or watched last, as the row on the page (#1173): a long series opened at episode 1.
             // Another page opens at its top.
-            .modifier(OpensAtEpisode(currentEpisodeID))
+            .modifier(OpensAtEpisode(currentEpisodeID, among: shown.lazy.map(\.id)))
             .id("\(page ?? -1)|\(sheetListOnly)")
             .navigationTitle(L10n.text("Episodes"))
             #if os(iOS)
@@ -7010,6 +7494,21 @@ struct EpisodeDropdownLabel: View {
 #endif
 
 extension VideoDetailView {
+    /// What Discover's headline Play starts (#6941, #4597): the episode `playControl` picks for the full
+    /// page — watched last, or the next one once it is finished, else the active line's first.
+    private var headlineEpisode: (episode: Episode, continues: Bool)? {
+        guard let detail else { return nil }
+        let continuation = watchHistory?.continuation(in: detail.episodes)
+        guard let first = continuation ?? activeEpisodes.first ?? detail.episodes.first else { return nil }
+        return (first, first.id == continuation?.id)
+    }
+
+    /// The headline offer's identity: a new season, line or episode re-offers it.
+    private var headlineKey: String {
+        let headline = headlineEpisode
+        return "\(embed?.season ?? 0)|\(activeFlag)|\(headline?.episode.id ?? "")|\(headline?.continues ?? false)"
+    }
+
     /// Discover's title page (`DetailEmbed`): the source's episodes in the page's own rows. An episode opens the player,
     /// as on iPad, and plays as on this page: history, resume, lines, quality and the source's sign-ins are the same.
     @ViewBuilder func embedded(_ embed: DetailEmbed) -> some View {
@@ -7055,6 +7554,19 @@ extension VideoDetailView {
         // Its buttons are Liquid Glass, as on the watch page.
         .environment(\.glassControls, true)
         .task { if detail == nil { await loadDetail() } }
+        // The title page's main button becomes Play once there is an episode to start (#6941, #4597).
+        .onChange(of: headlineKey, initial: true) { _, _ in
+            if let headline = headlineEpisode { embed.play.offer(owner: embedPlayOwner, continues: headline.continues) }
+            else { embed.play.withdraw(owner: embedPlayOwner) }
+        }
+        .onChange(of: embed.play.requests) { _, _ in
+            if let headline = headlineEpisode { startRequest { await play(headline.episode) } }
+        }
+        // Back from a page pushed over this one: the offer was withdrawn as it left, and the key has not
+        // changed since, so offer it again.
+        .onAppear {
+            if let headline = headlineEpisode { embed.play.offer(owner: embedPlayOwner, continues: headline.continues) }
+        }
         // The season is part of the id (#3312): sources list a show's seasons under the same video id, so
         // switching seasons changes embed.season but not detail?.id — without it the stills task never re-ran
         // and kept the previous season's stills while the episode names (from the reloaded source detail)
@@ -7065,7 +7577,10 @@ extension VideoDetailView {
         .onChange(of: embed.season) { _, _ in
             if let flag = seasonFlag { preferenceChosenFlag = nil; selectedFlag = flag }
         }
-        .onDisappear { requestTask?.cancel() }
+        .onDisappear {
+            requestTask?.cancel()
+            embed.play.withdraw(owner: embedPlayOwner)
+        }
         #if os(tvOS)
         .fullScreenCover(item: $bundleSignIn) { pending in
             CatPawSignInView(client: client, provider: pending.provider) { retryAfterSignIn() }
@@ -7075,7 +7590,7 @@ extension VideoDetailView {
         }
         #else
         .sheet(isPresented: $showsAllEpisodes) { allEpisodes }
-        #if os(iOS)
+        #if os(iOS) || os(macOS)
         .sheet(isPresented: $showsConfigCenter, onDismiss: { Task { await store.refreshBundle(of: client.site, page: configCenterAddress()) } }) { ConfigCenterView { await configCenterAddress() } }
         #endif
         .sheet(item: $bundleSignIn) { pending in
@@ -7130,6 +7645,7 @@ extension VideoDetailView {
     private func tvEmbeddedEpisodes(_ embed: DetailEmbed) -> some View {
         let items = activeEpisodes
         let metadata = tmdb.episodes(items, among: detail?.episodes ?? [])
+        let overviews = TMDBEpisodeTile.hasOverviews(metadata.values)
         // A movie has no season for `embeddedTMDB` to load, so no stills: its tiles take the work's own landscape
         // backdrop, which the page already shows, instead of a bare plate.
         let backdrops = tmdb.episodeBackdrops.isEmpty ? [embed.work.backdrop].compactMap { $0 } : tmdb.episodeBackdrops
@@ -7186,7 +7702,7 @@ extension VideoDetailView {
                             Button { startRequest { await play(episode) } } label: {
                                 TMDBEpisodeTile(name: episodeTitle(episode), info: metadata[episode.id], detail: episodeDetails[episode.id],
                                                 current: episode.id == current, loading: episode.id == loadingEpisode, width: 360,
-                                                backdrops: backdrops, showsOverview: true, watch: marks.state(episode.id),
+                                                backdrops: backdrops, showsOverview: overviews, watch: marks.state(episode.id),
                                                 source: episode.name)
                             }
                             .tmdbCardButton()
@@ -7213,6 +7729,33 @@ extension VideoDetailView {
     }
 }
 
+/// Discover's headline Play (#6941, #4597): the embedded episode list offers what it would play, and the
+/// title page's main button asks for it, so a match the page already found is played instead of searched
+/// for again. Playing itself stays in `VideoDetailView.play`, with its quality choice, sign-ins and resume.
+/// One offer at a time: a source or season change replaces the embedded page, and the page leaving must
+/// not withdraw its successor's offer, so each offer carries its page's token.
+@MainActor @Observable final class DetailEmbedPlay {
+    private(set) var canPlay = false
+    private(set) var continues = false
+    @ObservationIgnored private var owner: UUID?
+    private(set) var requests = 0
+
+    func offer(owner: UUID, continues: Bool) {
+        self.owner = owner
+        if !canPlay { canPlay = true }
+        if self.continues != continues { self.continues = continues }
+    }
+
+    func withdraw(owner: UUID) {
+        guard self.owner == owner else { return }
+        self.owner = nil
+        if canPlay { canPlay = false }
+        if continues { continues = false }
+    }
+
+    func play() { if canPlay { requests += 1 } }
+}
+
 /// What Discover's title page asks of the video page whose episodes it shows (`DiscoverSourceEpisodes`).
 struct DetailEmbed {
     /// The title the page is about, so TMDB's stills need no lookup.
@@ -7222,6 +7765,8 @@ struct DetailEmbed {
     let catalogFallback: () -> AnyView
     /// Change Source in the episodes' heading.
     let changeSource: () -> Void
+    /// The title page's headline Play, offered by this page's episodes (#6941, #4597).
+    let play: DetailEmbedPlay
     /// The app's light or dark look. The page draws in its art's own (white text on dark art), and its sheets
     /// inherited that while their background follows the app: All Episodes went white on white at full height.
     let appColorScheme: ColorScheme
@@ -7286,7 +7831,11 @@ struct OpensAtEpisode: ViewModifier {
     /// sideways as the viewer dragged up and down a long drama (#2561). Once placed, plain tracking only
     /// observes which item is in view and stops re-aligning it.
     @State private var settled = false
-    init(_ episode: Episode.ID?) { self.episode = episode }
+    /// `shown`: the episodes in the list. Another group of a long series doesn't hold the one playing, and the list, sent to
+    /// an episode it doesn't have, could stand empty (#11153): it opens at its top.
+    init(_ episode: Episode.ID?, among shown: some Sequence<Episode.ID>) {
+        self.episode = episode.flatMap { shown.contains($0) ? $0 : nil }
+    }
     func body(content: Content) -> some View {
         content
             .scrollPosition(id: $position, anchor: settled ? nil : .center)
@@ -7384,6 +7933,17 @@ private struct PadPlayerHold: UIViewControllerRepresentable {
             super.viewDidAppear(animated)
             apply(playing: playing, fullScreen: fullScreen)
         }
+        /// Back from another app the system opened the sidebar again, over the picture's left side (#10435): the picture
+        /// narrows then, which lays this view out, and the sidebar steps aside again.
+        override func viewDidLayoutSubviews() {
+            super.viewDidLayoutSubviews()
+            guard fullScreen else { return }
+            // Not in the middle of the sidebar's own layout.
+            DispatchQueue.main.async { [weak self] in
+                guard let self, fullScreen, viewIfLoaded?.window != nil else { return }
+                UIView.performWithoutAnimation { self.apply(playing: self.playing, fullScreen: true) }
+            }
+        }
         /// The next page gets the system's own swipes and the sidebar back.
         override func viewWillDisappear(_ animated: Bool) {
             super.viewWillDisappear(animated)
@@ -7398,7 +7958,7 @@ private struct PadPlayerHold: UIViewControllerRepresentable {
             }
             guard #available(iOS 18.0, *) else { return }
             if fullScreen {
-                guard tabs == nil, let bar = tabBarController, bar.mode != .tabBar else { return }
+                guard let bar = tabs ?? tabBarController, bar.mode != .tabBar else { return }
                 // Still owed from a Full Screen that ended in portrait: this one owes it now.
                 let owed = bar.view.subviews.compactMap { $0 as? SidebarReturn }
                 owed.forEach { $0.removeFromSuperview() }
@@ -7486,10 +8046,35 @@ struct EdgeSwipeBack: UIViewControllerRepresentable {
             // Pushed from a search field still active (after Search was pressed), the bar the page hides stayed, and
             // its Back showed over the page's own.
             if navigationController?.isNavigationBarHidden == false { navigationController?.setNavigationBarHidden(true, animated: animated) }
+            NotificationCenter.default.addObserver(self, selector: #selector(keepBarHidden), name: UIApplication.didBecomeActiveNotification, object: nil)
+        }
+
+        /// Back in the app from Picture in Picture, iOS 18 showed the bar this page hides: its Back sat over the picture and
+        /// pushed the danmaku and the controls down (#11118). The bar changes the page's safe area, which tells of it.
+        override func viewSafeAreaInsetsDidChange() {
+            super.viewSafeAreaInsetsDidChange()
+            keepBarHidden()
+        }
+
+        private var hidAgain = Date.distantPast
+        @objc private func keepBarHidden() {
+            // After the update that showed it, and only for the page on top: the bar of a page going over this one is that page's.
+            DispatchQueue.main.async { [weak self] in
+                guard let self, viewIfLoaded?.window != nil, let stack = navigationController, !stack.isNavigationBarHidden,
+                      stack.transitionCoordinator == nil, let top = stack.topViewController,
+                      sequence(first: self as UIViewController, next: \.parent).contains(where: { $0 === top }),
+                      Date().timeIntervalSince(hidAgain) > 0.5 else { return }
+                hidAgain = Date()
+                Diagnostics.shared.record(.info, "player", "watch page's navigation bar was shown; hidden again")
+                stack.setNavigationBarHidden(true, animated: false)
+            }
         }
 
         override func viewDidAppear(_ animated: Bool) {
             super.viewDidAppear(animated)
+            // A page with a zoom transition (CoverZoom.swift) owns its own interactive dismiss gesture;
+            // re-enabling the stack's slide-pop recognizers on top of it causes the two to fight (#10693).
+            if #available(iOS 18, *), navigationController?.topViewController?.preferredTransition != nil { return }
             guard EdgeSwipeBack.followsFinger else {
                 if edgeSwipe == nil, let stack = navigationController?.view {
                     let swipe = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(edgeSwiped(_:)))
@@ -7511,6 +8096,7 @@ struct EdgeSwipeBack: UIViewControllerRepresentable {
 
         override func viewWillDisappear(_ animated: Bool) {
             super.viewWillDisappear(animated)
+            NotificationCenter.default.removeObserver(self, name: UIApplication.didBecomeActiveNotification, object: nil)
             revealBarBesidePage()
             if let edgeSwipe { edgeSwipe.view?.removeGestureRecognizer(edgeSwipe); self.edgeSwipe = nil }
             // The swipe already under way goes on; other pages get the system's own rules back.
@@ -7531,8 +8117,26 @@ struct EdgeSwipeBack: UIViewControllerRepresentable {
                   let to = coordinator.viewController(forKey: .to), stack.viewControllers.last === to else { return }
             // A page that grew out of its cover shrinks back into it (CoverZoom.swift), and its own view stays where it is
             // while the system moves a picture of it: a mask beside it hid the whole bar until the animation had come to
-            // rest, and at times for seconds after (#9274). The system brings the bar in with that animation itself.
-            if #available(iOS 18, *), from.preferredTransition != nil { return }
+            // rest, and at times for seconds after (#9274). Keep the bar masked only while the finger drags so the
+            // previous page's navigation bar and search field do not float over the video (#10693), then clear the mask
+            // as soon as the finger lets go.
+            if #available(iOS 18, *), from.preferredTransition != nil {
+                guard coordinator.isInteractive else { return }
+                let bar = stack.navigationBar
+                // UIKit's own bar transition overwrites `alpha`/`isHidden`; a zero-size mask stays intact while dragging
+                // and is cleared the moment the finger lets go, avoiding the delayed reappear of #9274.
+                let mask = UIView()
+                mask.backgroundColor = .black
+                bar.mask = mask
+                coordinator.notifyWhenInteractionChanges { [weak bar, weak mask] context in
+                    guard !context.isInteractive, !context.isCancelled, let bar, bar.mask === mask else { return }
+                    bar.mask = nil
+                }
+                coordinator.animate(alongsideTransition: nil) { [weak bar, weak mask] _ in
+                    if let bar, bar.mask === mask { bar.mask = nil }
+                }
+                return
+            }
             let bar = stack.navigationBar
             let mask = UIView()
             mask.backgroundColor = .black
@@ -7619,7 +8223,10 @@ struct HoldTabBarHidden: UIViewControllerRepresentable {
         Controller(usesPresentingTabBar: usesPresentingTabBar, givesStripToPage: givesStripToPage)
     }
     func updateUIViewController(_ controller: Controller, context: Context) {}
-    static func dismantleUIViewController(_ controller: Controller, coordinator: Coordinator) { controller.handBack() }
+    static func dismantleUIViewController(_ controller: Controller, coordinator: Coordinator) {
+        controller.handBack()
+        controller.showBarLeftHidden()
+    }
 
     final class Controller: UIViewController {
         private let usesPresentingTabBar: Bool
@@ -7636,9 +8243,14 @@ struct HoldTabBarHidden: UIViewControllerRepresentable {
         /// The bar this page hid itself, weak: the page comes and goes, the tab controller stays. A bar SwiftUI hid
         /// is never handed back from here, so the next page's own hide stands.
         private weak var bar: UITabBar?
+        /// The page is on its way out: a layout during that must not take down the bar just handed back (#10988).
+        private var leaving = false
 
         override func viewWillAppear(_ animated: Bool) {
             super.viewWillAppear(animated)
+            leaving = false
+            if let tabs = tabBarController { leftTabs = tabs }
+            if let stack = navigationController { leftStack = stack }
             // Not while a finger drags the page back into view: it may let go, and the page on top keep its bar.
             if #available(iOS 26, *), transitionCoordinator?.isInteractive != true { hideBarShownEarly() }
         }
@@ -7666,6 +8278,8 @@ struct HoldTabBarHidden: UIViewControllerRepresentable {
         override func viewWillDisappear(_ animated: Bool) {
             super.viewWillDisappear(animated)
             handBack()
+            if let tabs = tabBarController { leftTabs = tabs }
+            if let stack = navigationController { leftStack = stack }
             if #available(iOS 26, *) { showBarAsPageShrinks() }
         }
 
@@ -7683,9 +8297,51 @@ struct HoldTabBarHidden: UIViewControllerRepresentable {
             } else {
                 tabs.setTabBarHidden(false, animated: true)
             }
-            coordinator.animate(alongsideTransition: nil) { [weak tabs] context in
-                if context.isCancelled { tabs?.setTabBarHidden(true, animated: false) }
+            coordinator.animate(alongsideTransition: nil) { [weak tabs, weak stack, weak to] context in
+                if context.isCancelled {
+                    tabs?.setTabBarHidden(true, animated: false)
+                } else {
+                    DispatchQueue.main.async { Self.restoreBarIfNeeded(tabs: tabs, stack: stack, page: to) }
+                }
             }
+        }
+
+        private weak var leftTabs: UITabBarController?
+        private weak var leftStack: UINavigationController?
+
+        /// Gone back from before it had finished opening or loading, the page's hide could land after it had left: SwiftUI's own
+        /// on iOS 26, where the zoom back can take three seconds, and `hold()` on a last layout before it. The page behind then
+        /// stayed without its bar until another was opened (#10355, #10937, #10988). Looked at again until everything has settled.
+        /// Only for the page that was behind: one opened meanwhile may hide the bar itself.
+        func showBarLeftHidden() {
+            guard let tabs = leftTabs, let stack = leftStack, let page = stack.topViewController else { return }
+            leftTabs = nil; leftStack = nil
+            for wait in [0.1, 0.5, 1.0, 1.8, 2.8, 4.0] {
+                DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak tabs, weak stack, weak page] in
+                    Self.restoreBarIfNeeded(tabs: tabs, stack: stack, page: page)
+                }
+            }
+        }
+
+        private static func restoreBarIfNeeded(tabs: UITabBarController?, stack: UINavigationController?, page: UIViewController?) {
+            guard let tabs, let stack, let page, stack.viewIfLoaded?.window != nil,
+                  stack.topViewController === page, !holdsBar(page) else { return }
+            if let coordinator = stack.transitionCoordinator {
+                coordinator.animate(alongsideTransition: nil) { [weak tabs, weak stack, weak page] _ in
+                    DispatchQueue.main.async { restoreBarIfNeeded(tabs: tabs, stack: stack, page: page) }
+                }
+                return
+            }
+            if #available(iOS 26, *) {
+                if tabs.isTabBarHidden { tabs.setTabBarHidden(false, animated: true) }
+            } else if tabs.tabBar.isHidden {
+                tabs.tabBar.isHidden = false
+            }
+        }
+
+        override func viewDidDisappear(_ animated: Bool) {
+            super.viewDidDisappear(animated)
+            showBarLeftHidden()
         }
 
         /// Whether a page hides the bar too: another watch page, gone back to from one opened on it.
@@ -7697,7 +8353,7 @@ struct HoldTabBarHidden: UIViewControllerRepresentable {
             // Seen on iOS 18 (#2941). iOS 26's floating tab bar keeps the toolbar hide through a turn, and its own
             // hiding must not be fought with the flag.
             if #available(iOS 26, *) { return }
-            guard let tabs = tabBarController ?? presentingTabBarController, !tabs.tabBar.isHidden else { return }
+            guard !leaving, let tabs = tabBarController ?? presentingTabBarController, !tabs.tabBar.isHidden else { return }
             bar = tabs.tabBar
             tabs.tabBar.isHidden = true
             if givesStripToPage { giveStrip(to: tabs.selectedViewController) }
@@ -7705,10 +8361,15 @@ struct HoldTabBarHidden: UIViewControllerRepresentable {
 
         /// SwiftUI keeps the bar's strip out of the page's safe area until something else changes it, such as a turn: the
         /// player's controls stood a bar's height too high. Moving the insets there and back has it look again. Not
-        /// during the layout pass this is called from.
+        /// during the layout pass this is called from, nor while the phone turns (#10184).
         private func giveStrip(to page: UIViewController?) {
-            DispatchQueue.main.async { [weak page] in
+            // Held until it is done: the player's page is gone by then when it hands the bar back.
+            DispatchQueue.main.async { [self, weak page] in
                 guard let page else { return }
+                if let turn = page.transitionCoordinator {
+                    turn.animate(alongsideTransition: nil) { _ in self.giveStrip(to: page) }
+                    return
+                }
                 let insets = page.additionalSafeAreaInsets
                 page.additionalSafeAreaInsets.bottom += 1
                 page.view.layoutIfNeeded()
@@ -7729,7 +8390,13 @@ struct HoldTabBarHidden: UIViewControllerRepresentable {
 
         /// Other pages get their bar back.
         func handBack() {
-            if let bar, bar.isHidden { bar.isHidden = false }
+            leaving = true
+            if let bar, bar.isHidden {
+                bar.isHidden = false
+                // The page under the full-screen player kept the room it had without the bar: the music bar came back
+                // behind the tab bar and stayed there (#11369).
+                if usesPresentingTabBar { giveStrip(to: (bar.delegate as? UITabBarController)?.selectedViewController) }
+            }
             bar = nil
         }
     }
@@ -7788,7 +8455,7 @@ enum CloudDrive {
     /// determine that it doesn't need a sign-in. Plugin-owned accounts (Baidu / Aliyun / 115 / Xunlei) remain manual.
     static func canAutoPlayPreferred(_ preferred: PreferredCloudLine) -> Bool {
         switch preferred {
-        case .baidu, .aliyun, .pan115, .xunlei: false
+        case .baidu, .aliyun, .pan115, .xunlei, .pan123, .tianyi, .mobile, .guangya: false
         case .quark: canAutoPlay("夸克")
         case .uc: canAutoPlay("UC")
         case .automatic: true
@@ -7903,7 +8570,9 @@ struct EpisodeRow: View {
                     }
                     .foregroundStyle(.secondary).layoutPriority(1)
                 } else if let detail = parts.detail {
+                    // A size keeps its room beside a long name, which left it one digit (#10924); a long note gives way.
                     Text(detail).font(.caption).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
+                        .fixedSize(horizontal: detail.count < 16, vertical: false)
                 }
                 if let download { DownloadState(item: download) }
             }
@@ -7973,7 +8642,7 @@ extension VideoDetailView {
             bvid: video.id, title: detail?.name ?? video.name, cover: current.poster, coverHeaders: current.posterHeaders,
             synopsis: detail.map(synopsisText) ?? "", creator: bilibiliCreator, client: client,
             saved: store.favorites.contains(videoFavorite()), toggleSaved: { store.favorites.toggle(videoFavorite()) },
-            download: { choosingDownloads = true }, hasParts: activeEpisodes.count > 1
+            download: { choosingDownloads = true }, together: bilibiliTogether, hasParts: activeEpisodes.count > 1
         ) {
             bilibiliTVPlay
         } parts: {
@@ -8053,6 +8722,10 @@ extension VideoDetailView {
                 VStack(alignment: .leading, spacing: 22) {
                     bilibiliTVPlay
                     HStack(alignment: .top, spacing: 16) {
+                        tvPlate("person.2", caption: L10n.text("Together"), id: "detail.watchTogether", focus: .together) {
+                            if let episode = headlineEpisode?.episode { watchTogether(episode) }
+                        }
+                        .disabled(headlineEpisode == nil)
                         tvPlate("arrow.down.circle", caption: L10n.text("Cache"), id: "detail.download", focus: .download) {
                             choosingDownloads = true
                         }
@@ -8275,7 +8948,7 @@ struct HeroTitleArt: View {
 #if os(tvOS)
 /// The cover behind Apple TV's loading page, as the Bilibili page's: a landscape cover across the screen, sharp; a
 /// poster, which would crop to a few enlarged pixels, as a soft blur of its colours. Darker toward the text.
-enum TVHeroItem: Hashable { case download, favorite, search, synopsis }
+enum TVHeroItem: Hashable { case together, download, favorite, search, synopsis }
 
 private enum TVDetailMetrics {
     static let gutter: CGFloat = 96
@@ -8346,6 +9019,7 @@ extension VideoDetailView {
         // back chevron whatever the cover, so a bright cover's light toolbar drew a black chevron on black on macOS 15,
         // whose toolbar buttons have no platter.
         .artUnderToolbar(titled: macPastHero)
+        .macCircularBackButton()
     }
 
     private var bilibiliMacPage: some View {
@@ -8354,7 +9028,7 @@ extension VideoDetailView {
             bvid: video.id, title: detail?.name ?? video.name, cover: current.poster, coverHeaders: current.posterHeaders,
             synopsis: detail.map(synopsisText) ?? "", creator: bilibiliCreator, client: client,
             saved: store.favorites.contains(videoFavorite()), toggleSaved: { store.favorites.toggle(videoFavorite()) },
-            download: { choosingDownloads = true }, hasParts: activeEpisodes.count > 1, pastHero: $macPastHero
+            download: { choosingDownloads = true }, together: bilibiliTogether, hasParts: activeEpisodes.count > 1, pastHero: $macPastHero
         ) {
             macPlay
         } parts: {
@@ -8416,6 +9090,10 @@ extension VideoDetailView {
             VStack(alignment: .leading, spacing: 18) {
                 macPlay
                 HStack(alignment: .top, spacing: 6) {
+                    MacPlate(symbol: "person.2", caption: L10n.text("Together"), id: "detail.watchTogether") {
+                        if let episode = headlineEpisode?.episode { watchTogether(episode) }
+                    }
+                    .disabled(headlineEpisode == nil).help(L10n.text("Watch Together"))
                     MacPlate(symbol: "arrow.down.circle", caption: L10n.text("Cache"), id: "detail.download") { choosingDownloads = true }
                         .disabled(detail?.episodes.isEmpty ?? true)
                     // The heart needs no episodes (#5490): a title whose source gave no lines can still be
@@ -8926,6 +9604,7 @@ struct SeasonsSheet: View {
 /// season whose details fail, or come back with no episodes, is left out and named below the list. Picking an
 /// episode closes the sheet and plays it as the page behind would, under its own season's title.
 private struct MergedSeasonsView: View {
+    @Environment(Store.self) private var store
     let seasons: [SeasonTitles.Found]
     let client: CatalogClient
     let play: (Video, Episode) -> Void
@@ -9023,9 +9702,10 @@ private struct MergedSeasonsView: View {
             for episode in detail.episodes where !flags.contains(episode.flag) { flags.append(episode.flag) }
             // Every season is a new title; its picker is a manual choice, so the preferred visible line can
             // be offered here too. Without a matching preference, leave the existing policy untouched.
-            let preference = PreferredCloudLine.current()
-            let flag = preference.initialFlag(flags, hideFast: PlaybackLineFilter.isHideFast())
-                ?? CloudDrive.preferredFlag(flags) ?? flags.first ?? ""
+            let rule = store.sourceLines.resolved(for: client, order: PreferredCloudLine.currentOrder(), hideFast: PlaybackLineFilter.isHideFast())
+            let orderedFlags = PreferredCloudLine.ordered(flags, by: rule.order)
+            let flag = PreferredCloudLine.match(flags, hideFast: rule.hideFast, order: rule.order)?.flag
+                ?? CloudDrive.preferredFlag(orderedFlags) ?? orderedFlags.first ?? ""
             // The details may answer under another id than the season was found by; history keeps the found one,
             // as a season's own page keeps the id it was opened with.
             groups.append(SeasonGroup(season: item.season, video: detail.opened(as: item.video.id),
@@ -9070,5 +9750,45 @@ extension View {
     @ViewBuilder func refreshable(if enabled: Bool, action: @escaping @MainActor @Sendable () async -> Void) -> some View {
         if enabled { refreshable { await action() } } else { self }
     }
+}
+#endif
+
+#if !os(tvOS)
+/// A place on a scrolling page to come back to, for content that folds away above the finger. The pages that show a
+/// `VideoDetailView` scroll in views of their own, so it finds the one it is in.
+@MainActor private final class PagePlace {
+    /// Room left above it, clear of the fade at a page's top.
+    private static let margin = 28.0
+    #if os(macOS)
+    fileprivate weak var view: NSView?
+    func reveal() {
+        guard let view, let scroll = view.enclosingScrollView, let page = scroll.documentView else { return }
+        let clip = scroll.contentView, y = view.convert(view.bounds, to: page).minY - Self.margin
+        guard page.isFlipped, y < clip.bounds.minY else { return }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.32
+            context.timingFunction = CAMediaTimingFunction(controlPoints: 0.32, 0.72, 0, 1)
+            clip.animator().setBoundsOrigin(NSPoint(x: clip.bounds.minX, y: max(0, y)))
+        } completionHandler: { MainActor.assumeIsolated { scroll.reflectScrolledClipView(clip) } }
+    }
+    struct Finder: NSViewRepresentable {
+        let place: PagePlace
+        func makeNSView(context: Context) -> NSView { let view = NSView(); place.view = view; return view }
+        func updateNSView(_ view: NSView, context: Context) { place.view = view }
+    }
+    #else
+    fileprivate weak var view: UIView?
+    func reveal() {
+        guard let view, let scroll = sequence(first: view, next: \.superview).lazy.compactMap({ $0 as? UIScrollView }).first else { return }
+        let top = scroll.adjustedContentInset.top, y = view.convert(view.bounds, to: scroll).minY - Self.margin
+        guard y < scroll.contentOffset.y + top else { return }
+        scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: max(-top, y - top)), animated: true)
+    }
+    struct Finder: UIViewRepresentable {
+        let place: PagePlace
+        func makeUIView(context: Context) -> UIView { let view = UIView(); view.isUserInteractionEnabled = false; place.view = view; return view }
+        func updateUIView(_ view: UIView, context: Context) { place.view = view }
+    }
+    #endif
 }
 #endif
