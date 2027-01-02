@@ -225,8 +225,27 @@ public actor Emby {
         }
         if let start, let limit { query["StartIndex"] = String(start); query["Limit"] = String(limit) }
         let answer = try await call(server, query: query) { "/Users/\($0)/Items" } as? [String: Any]
-        let items = answer?["Items"] as? [[String: Any]] ?? []
-        return (items, Self.total(answer, start: start ?? 0, limit: limit, count: items.count))
+        var items = answer?["Items"] as? [[String: Any]] ?? []
+        let total = Self.total(answer, start: start ?? 0, limit: limit, count: items.count)
+        // A folder asked for whole can still come back as only the server's first page — 50 episodes of a
+        // series' 180 (#11856) — while its total says how many there are. Keep asking from where it stopped
+        // until the folder is whole; a page that only repeats what is already here ends it, so a server that
+        // ignores StartIndex can't loop or list an episode twice.
+        if start == nil, limit == nil {
+            var seen = Set(items.compactMap { $0["Id"] as? String })
+            while let next = Self.nextPage(total: total, fetched: items.count) {
+                var more = query
+                more["StartIndex"] = String(next.start); more["Limit"] = String(next.limit)
+                let answer = try await call(server, query: more) { "/Users/\($0)/Items" } as? [String: Any]
+                let batch = (answer?["Items"] as? [[String: Any]] ?? []).filter { item in
+                    guard let id = item["Id"] as? String else { return true }
+                    return seen.insert(id).inserted
+                }
+                if batch.isEmpty { break }
+                items += batch
+            }
+        }
+        return (items, max(total, items.count))
     }
 
     /// The user's libraries, remembering which list their films or series as a whole.
@@ -318,6 +337,13 @@ public actor Emby {
         let said = (answer?["TotalRecordCount"] as? NSNumber)?.intValue ?? 0
         guard count > 0, said < start + count else { return said }
         return start + count + (count == limit ? 1 : 0)
+    }
+
+    /// Where a whole folder's next page starts, and how much of it to ask for, when the server answered with
+    /// fewer than its total (#11856); nil once everything it counted is here.
+    static func nextPage(total: Int, fetched: Int) -> (start: Int, limit: Int)? {
+        guard fetched > 0, fetched < total else { return nil }
+        return (fetched, min(200, total - fetched))
     }
 
     static func titlesQuery(library: MediaLibrary?, term: String, order: MediaLibraryOrder, start: Int, limit: Int) -> [String: String] {

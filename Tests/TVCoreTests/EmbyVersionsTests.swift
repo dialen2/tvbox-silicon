@@ -110,3 +110,14 @@ struct EmbyVersionsTests {
     moved.url = URL(string: "https://plex.example/library/parts/1/file.mp4")
     #expect(MediaServerRedirect.request(moved, from: original).value(forHTTPHeaderField: "X-Plex-Token") == "secret")
 }
+
+/// #11856: a series of 180 episodes listed only its first 50. A whole folder the server answered with a
+/// first page keeps asking from where it stopped, and stops once its total is here.
+@Test func aWholeFolderAnsweredWithOnePageAsksForTheRest() {
+    #expect(Emby.nextPage(total: 180, fetched: 50)?.start == 50)
+    #expect(Emby.nextPage(total: 180, fetched: 50)?.limit == 130)
+    #expect(Emby.nextPage(total: 180, fetched: 100)?.start == 100)
+    #expect(Emby.nextPage(total: 180, fetched: 180) == nil)
+    #expect(Emby.nextPage(total: 50, fetched: 50) == nil)
+    #expect(Emby.nextPage(total: 0, fetched: 0) == nil)
+}
