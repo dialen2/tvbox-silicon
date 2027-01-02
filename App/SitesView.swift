@@ -8490,16 +8490,34 @@ struct HoldTabBarHidden: UIViewControllerRepresentable {
 
 /// At a tab's first page: the tab bar is there whenever that page is. A watch page that closed while another tab was on
 /// screen could leave its hide behind, as `showBarLeftHidden` only looks at a stack that is on screen: back on the tab, its
-/// first page stood without the bar and there was no way to another tab (#11642).
+/// first page stood without the bar and there was no way to another tab (#11642). Coming back from the Home screen
+/// brought no `viewDidAppear` either, so a bar left hidden then stayed gone until the app was relaunched (#11965), and
+/// back from a title's page it could stay gone the same way (#11966).
 struct KeepTabBarAtRoot: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> Controller { Controller() }
     func updateUIViewController(_ controller: Controller, context: Context) {}
 
     final class Controller: UIViewController {
+        override func viewWillAppear(_ animated: Bool) {
+            super.viewWillAppear(animated)
+            // Only while this first page is the one on screen: a page pushed over it may hide the bar itself.
+            NotificationCenter.default.addObserver(self, selector: #selector(check), name: UIApplication.didBecomeActiveNotification, object: nil)
+        }
+
         override func viewDidAppear(_ animated: Bool) {
             super.viewDidAppear(animated)
+            check()
+        }
+
+        override func viewWillDisappear(_ animated: Bool) {
+            super.viewWillDisappear(animated)
+            NotificationCenter.default.removeObserver(self, name: UIApplication.didBecomeActiveNotification, object: nil)
+        }
+
+        /// Looked at again until everything has settled, as `showBarLeftHidden` does: a hide can land seconds late.
+        @objc private func check() {
             guard UIDevice.current.userInterfaceIdiom == .phone else { return }
-            for wait in [0.1, 0.5, 1.0, 1.8] {
+            for wait in [0.1, 0.5, 1.0, 1.8, 2.8, 4.0] {
                 DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
                     guard let self, self.viewIfLoaded?.window != nil, let stack = self.navigationController, stack.viewControllers.count == 1 else { return }
                     HoldTabBarHidden.Controller.restoreBarIfNeeded(tabs: self.tabBarController, stack: stack, page: stack.topViewController)
